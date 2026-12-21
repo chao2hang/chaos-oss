@@ -25,21 +25,21 @@ type metricsCollector struct {
 	registry        *prometheus.Registry
 
 	// in-memory snapshot for the JSON stats API
-	mu       sync.Mutex
-	since    time.Time
-	total    int64
-	errors   int64
+	mu        sync.Mutex
+	since     time.Time
+	total     int64
+	errors    int64
 	bytesInT  int64
 	bytesOutT int64
-	byKey    map[string]*keyStats
+	byKey     map[string]*keyStats
 }
 
 type keyStats struct {
-	Requests  int64 `json:"requests"`
-	Errors    int64 `json:"errors"`
-	BytesIn   int64 `json:"bytes_in"`
-	BytesOut  int64 `json:"bytes_out"`
-	LastUsed  int64 `json:"last_used"` // unix ms
+	Requests int64 `json:"requests"`
+	Errors   int64 `json:"errors"`
+	BytesIn  int64 `json:"bytes_in"`
+	BytesOut int64 `json:"bytes_out"`
+	LastUsed int64 `json:"last_used"` // unix ms
 }
 
 var s3Metrics = newMetricsCollector()
@@ -85,7 +85,17 @@ func newMetricsCollector() *metricsCollector {
 }
 
 // observe records one completed request.
+func normalizeMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodPut, http.MethodPost, http.MethodDelete, http.MethodHead, http.MethodOptions:
+		return method
+	default:
+		return "OTHER"
+	}
+}
+
 func (m *metricsCollector) observe(method string, status int, bytes int64, d time.Duration, accessKey string) {
+	method = normalizeMethod(method)
 	key := accessKey
 	if key == "" {
 		key = "anonymous"
@@ -107,8 +117,15 @@ func (m *metricsCollector) observe(method string, status int, bytes int64, d tim
 	}
 	ks, ok := m.byKey[key]
 	if !ok {
-		ks = &keyStats{}
-		m.byKey[key] = ks
+		const maxKeyStats = 256
+		if len(m.byKey) >= maxKeyStats {
+			key = "other"
+			ks, ok = m.byKey[key]
+		}
+		if !ok {
+			ks = &keyStats{}
+			m.byKey[key] = ks
+		}
 	}
 	ks.Requests++
 	if status >= 400 {
@@ -126,14 +143,14 @@ func (m *metricsCollector) observe(method string, status int, bytes int64, d tim
 
 // StatsSnapshot is the JSON shape served by the admin stats API.
 type StatsSnapshot struct {
-	Since    time.Time           `json:"since"`
-	Total    int64               `json:"total"`
-	Errors   int64               `json:"errors"`
-	BytesIn  int64               `json:"bytes_in"`
-	BytesOut int64               `json:"bytes_out"`
-	ReplicationQueue int         `json:"replication_queue"`
-	AuditQueue       int         `json:"audit_queue"`
-	ByKeys   map[string]*keyStats `json:"by_keys"`
+	Since            time.Time            `json:"since"`
+	Total            int64                `json:"total"`
+	Errors           int64                `json:"errors"`
+	BytesIn          int64                `json:"bytes_in"`
+	BytesOut         int64                `json:"bytes_out"`
+	ReplicationQueue int                  `json:"replication_queue"`
+	AuditQueue       int                  `json:"audit_queue"`
+	ByKeys           map[string]*keyStats `json:"by_keys"`
 }
 
 // Snapshot returns current counters since process start.
@@ -146,14 +163,14 @@ func (m *metricsCollector) Snapshot() StatsSnapshot {
 		byKeys[k] = &cp
 	}
 	return StatsSnapshot{
-		Since:    m.since,
-		Total:    atomic.LoadInt64(&m.total),
-		Errors:   atomic.LoadInt64(&m.errors),
-		BytesIn:  atomic.LoadInt64(&m.bytesInT),
-		BytesOut: atomic.LoadInt64(&m.bytesOutT),
+		Since:            m.since,
+		Total:            atomic.LoadInt64(&m.total),
+		Errors:           atomic.LoadInt64(&m.errors),
+		BytesIn:          atomic.LoadInt64(&m.bytesInT),
+		BytesOut:         atomic.LoadInt64(&m.bytesOutT),
 		ReplicationQueue: ReplicationQueueDepth(),
 		AuditQueue:       op.S3AuditQueueLen(),
-		ByKeys:   byKeys,
+		ByKeys:           byKeys,
 	}
 }
 

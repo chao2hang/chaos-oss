@@ -4,6 +4,8 @@ package s3
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -20,6 +22,19 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	log "github.com/sirupsen/logrus"
 )
+
+// maxReplicationQueueDepth bounds the background retry backlog. The
+// queue is deliberately non-blocking for request handlers: once the
+// backlog is full new items are dropped with an explicit log line
+// instead of pinning S3 PUT/DELETE requests forever behind a stuck
+// storage driver. 1024 matches the old buffered channel capacity.
+const maxReplicationQueueDepth = 1024
+
+// errAttemptHardTimeout marks an attempt abandoned because the worker's
+// own wall-clock bound expired even though the storage driver ignored
+// its context. Such targets are not retried again for the same item, so
+// a permanently hung driver cannot accumulate leaked goroutines.
+var errAttemptHardTimeout = errors.New("background replication attempt hard timeout")
 
 // pendingPut represents an upload that needs (or may benefit from) a
 // background retry on one or more target paths. The data has already been
@@ -44,18 +59,30 @@ type pendingPut struct {
 // replicationWorker drains pendingPut items and re-issues fs.PutDirectly
 // calls for any failed targets, with exponential backoff. It also tracks
 // in-flight items so the upload path can hand off cleanup responsibility.
+//
+// The queue is a mutex-protected slice rather than a buffered channel:
+// Enqueue and Cancel must never block a request goroutine, even when the
+// single drain goroutine is pinned by a misbehaving driver or a
+// concurrent Cancel races with Enqueue.
 type replicationWorker struct {
-	queue chan *pendingPut
-	wg    sync.WaitGroup
-	mu    sync.Mutex
-	stop  chan struct{}
-	once  sync.Once
+	mu       sync.Mutex
+	queue    []*pendingPut
+	wg       sync.WaitGroup
+	stop     chan struct{}
+	notify   chan struct{}
+	once     sync.Once
+	stopOnce sync.Once
+	stopped  bool
 }
 
-var repWorker = &replicationWorker{
-	queue: make(chan *pendingPut, 1024),
-	stop:  make(chan struct{}),
+func newReplicationWorker() *replicationWorker {
+	return &replicationWorker{
+		notify: make(chan struct{}, 1),
+		stop:   make(chan struct{}),
+	}
 }
+
+var repWorker = newReplicationWorker()
 
 // Start launches the background replication worker. It is safe to call
 // multiple times; only the first call starts the goroutine.
@@ -70,44 +97,31 @@ func (w *replicationWorker) Start() {
 // processed with a short grace period; after that the temp files are
 // removed even if some paths were never reached.
 func (w *replicationWorker) Stop() {
+	w.stopOnce.Do(func() {
+		w.mu.Lock()
+		w.stopped = true
+		w.mu.Unlock()
+		close(w.stop)
+	})
+	w.wg.Wait()
+}
+
+func (w *replicationWorker) isStopped() bool {
 	select {
 	case <-w.stop:
-		return
+		return true
 	default:
-		close(w.stop)
+		return false
 	}
-	w.wg.Wait()
 }
 
 // Enqueue schedules a pending put for background replication. The temp
 // file ownership is transferred to the worker; the upload path must not
 // delete it itself once it returns.
-// ReplicationQueueDepth reports how many replication retries are
-// pending (observability).
-func ReplicationQueueDepth() int {
-	return len(repWorker.queue)
-}
-
-func (w *replicationWorker) Cancel(bucket, object string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	// Drain matching items from queue
-	n := len(w.queue)
-drain:
-	for i := 0; i < n; i++ {
-		select {
-		case p := <-w.queue:
-			if p.bucket == bucket && p.object == object {
-				_ = os.Remove(p.cachedFile)
-			} else {
-				w.queue <- p
-			}
-		default:
-			break drain
-		}
-	}
-}
-
+//
+// Enqueue never blocks the caller: if the worker is stopped or the queue
+// is full, the temp file is removed and an error is logged so the S3
+// request can still complete within its own deadline.
 func (w *replicationWorker) Enqueue(p *pendingPut) {
 	if p == nil || len(p.targets) == 0 {
 		if p != nil {
@@ -116,31 +130,104 @@ func (w *replicationWorker) Enqueue(p *pendingPut) {
 		return
 	}
 	w.Start()
+	w.mu.Lock()
+	if w.stopped || len(w.queue) >= maxReplicationQueueDepth {
+		stopped := w.stopped
+		depth := len(w.queue)
+		w.mu.Unlock()
+		_ = os.Remove(p.cachedFile)
+		log.Errorf("[s3-replicate] dropping background replication for bucket=%s object=%s size=%d: queue stopped=%v depth=%d/%d targets=%v",
+			p.bucket, p.object, p.size, stopped, depth, maxReplicationQueueDepth, p.targets)
+		return
+	}
+	w.queue = append(w.queue, p)
+	w.mu.Unlock()
 	select {
-	case w.queue <- p:
-	case <-w.stop:
+	case w.notify <- struct{}{}:
+	default:
+	}
+}
+
+// ReplicationQueueDepth reports how many replication retries are
+// pending (observability).
+func ReplicationQueueDepth() int {
+	repWorker.mu.Lock()
+	defer repWorker.mu.Unlock()
+	return len(repWorker.queue)
+}
+
+// Cancel removes any queued replication items matching bucket/object and
+// deletes their temp files. It never blocks on the worker goroutine.
+func (w *replicationWorker) Cancel(bucket, object string) {
+	var removed []*pendingPut
+	w.mu.Lock()
+	kept := w.queue[:0]
+	for _, p := range w.queue {
+		if p.bucket == bucket && p.object == object {
+			removed = append(removed, p)
+		} else {
+			kept = append(kept, p)
+		}
+	}
+	for i := len(kept); i < len(w.queue); i++ {
+		w.queue[i] = nil
+	}
+	w.queue = kept
+	w.mu.Unlock()
+	for _, p := range removed {
 		_ = os.Remove(p.cachedFile)
 	}
+}
+
+func (w *replicationWorker) pop() *pendingPut {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.queue) == 0 {
+		return nil
+	}
+	p := w.queue[0]
+	w.queue[0] = nil
+	w.queue = w.queue[1:]
+	if len(w.queue) == 0 {
+		// Release the backing array of large drained queues.
+		w.queue = nil
+	}
+	return p
 }
 
 func (w *replicationWorker) run() {
 	defer wgRecover(&w.wg)
 	defer w.wg.Done()
 	for {
-		select {
-		case <-w.stop:
-			// drain remaining items with a short grace period
-			for {
-				select {
-				case p := <-w.queue:
-					w.processWithGrace(p, 2*time.Second)
-				default:
-					return
-				}
-			}
-		case p := <-w.queue:
-			w.processWithGrace(p, backgroundBudget(p.size))
+		if w.isStopped() {
+			w.drain(2 * time.Second)
+			return
 		}
+		p := w.pop()
+		if p == nil {
+			select {
+			case <-w.stop:
+				w.drain(2 * time.Second)
+				return
+			case <-w.notify:
+			}
+			continue
+		}
+		grace := backgroundBudget(p.size)
+		if w.isStopped() {
+			grace = 2 * time.Second
+		}
+		w.processWithGrace(p, grace)
+	}
+}
+
+func (w *replicationWorker) drain(grace time.Duration) {
+	for {
+		p := w.pop()
+		if p == nil {
+			return
+		}
+		w.processWithGrace(p, grace)
 	}
 }
 
@@ -194,6 +281,36 @@ var replicateAttemptFn = func(w *replicationWorker, p *pendingPut, target string
 	return w.attempt(p, target)
 }
 
+// runAttemptWithBudget runs one attempt under a hard wall-clock bound.
+// Storage drivers that ignore their context must not pin the worker
+// forever: on expiry the attempt is abandoned and the caller drops that
+// target instead of retrying it. The abandoned goroutine unwinds when
+// the driver eventually returns; drivers that ignore ctx forever leave
+// one goroutine per abandoned target. The goroutine's panics are
+// converted to errors so a faulty driver cannot crash the process.
+func runAttemptWithBudget(w *replicationWorker, p *pendingPut, target string, budget time.Duration) error {
+	if budget <= 0 {
+		return fmt.Errorf("%w after %s", errAttemptHardTimeout, budget)
+	}
+	resultCh := make(chan error, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				resultCh <- fmt.Errorf("storage driver panic on path %s: %v", target, r)
+			}
+		}()
+		resultCh <- replicateAttemptFn(w, p, target)
+	}()
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case err := <-resultCh:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("%w: target=%s after %s", errAttemptHardTimeout, target, budget)
+	}
+}
+
 // processWithGrace retries a single pending put with backoff and a
 // soft deadline. When the deadline expires the remaining targets are
 // dropped and the temp file is cleaned up. A panic from a faulty
@@ -213,24 +330,36 @@ func (w *replicationWorker) processWithGrace(p *pendingPut, grace time.Duration)
 	backoff := 500 * time.Millisecond
 	const maxBackoff = 30 * time.Second
 	for len(p.targets) > 0 && time.Now().Before(deadline) {
-		select {
-		case <-w.stop:
+		if w.isStopped() {
 			// hard shutdown: do not retry, but still clean up
 			p.targets = nil
-		default:
-		}
-		if len(p.targets) == 0 {
 			break
 		}
-		remaining := p.targets[:0]
-		for _, target := range p.targets {
+		var remaining []string
+		for i, target := range p.targets {
+			if !time.Now().Before(deadline) {
+				remaining = append(remaining, p.targets[i:]...)
+				break
+			}
 			start := time.Now()
-			if err := replicateAttemptFn(w, p, target); err != nil {
-				logf("background replicate to %s failed: %v (will retry)", target, err)
-				remaining = append(remaining, target)
+			budget := attemptTimeout(p.size)
+			if rem := time.Until(deadline); rem < budget {
+				budget = rem
+			}
+			err := runAttemptWithBudget(w, p, target, budget)
+			if err != nil {
 				if p.bucket != "" {
 					probesFor(p.bucket).get(target).recordFailure()
 				}
+				if errors.Is(err, errAttemptHardTimeout) {
+					// Drop only the driver that ignored both ctx and our
+					// wall-clock bound; other targets still get their turn.
+					log.Errorf("[s3-replicate] DATA LOSS: bucket=%s object=%s target=%s abandoned after hard timeout: %v",
+						p.bucket, p.object, target, err)
+					continue
+				}
+				logf("background replicate to %s failed: %v (will retry)", target, err)
+				remaining = append(remaining, target)
 			} else {
 				logf("background replicate to %s succeeded", target)
 				if p.bucket != "" {
@@ -242,9 +371,16 @@ func (w *replicationWorker) processWithGrace(p *pendingPut, grace time.Duration)
 		if len(p.targets) == 0 {
 			break
 		}
-		// wait before next round
+		// wait before next round, never past the overall deadline
+		wait := backoff
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if wait <= 0 {
+			break
+		}
 		select {
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		case <-w.stop:
 			p.targets = nil
 		}

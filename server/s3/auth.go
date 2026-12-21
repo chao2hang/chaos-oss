@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -257,6 +258,8 @@ func gatekeeper(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 
+		ak := accessKeyFromRequest(r)
+		var key *model.S3AccessKey
 		// No keys configured: deny by default so the gateway can never
 		// be open by accident. Anonymous access requires an explicit
 		// opt-in via the s3_allow_anonymous_access setting.
@@ -266,12 +269,12 @@ func gatekeeper(next http.Handler) http.Handler {
 				return
 			}
 		} else {
-			ak := accessKeyFromRequest(r)
-			key, ok := s3KeyStore.lookup(ak)
+			k, ok := s3KeyStore.lookup(ak)
 			if !ok {
 				deny(w, r, ak, "invalid access key id", start)
 				return
 			}
+			key = k
 			// Verify the request signature using the credential store.
 			sigResult := signature.V4SignVerify(r)
 			if sigResult == signature.ErrUnsupportAlgorithm {
@@ -286,32 +289,47 @@ func gatekeeper(next http.Handler) http.Handler {
 				deny(w, r, ak, "source IP not allowed for this key", start)
 				return
 			}
-			if bucket, hasBucket := bucketFromPath(r.URL.Path); hasBucket {
-				// Reject path traversal attempts.
-				trimmed := strings.TrimPrefix(r.URL.Path, "/"+bucket+"/")
-				if hasDotSegment(trimmed) {
-					deny(w, r, ak, "path traversal is not allowed", start)
-					return
-				}
-				if !key.AllowsBucket(bucket) {
-					deny(w, r, ak, "key is not authorized for bucket "+bucket, start)
-					return
-				}
-			} else if key.Buckets != "" {
-				// scoped key: ListBuckets would leak other bucket names
-				deny(w, r, ak, "scoped keys cannot list all buckets", start)
+		}
+
+		// Common path/bucket authorization applies to both anonymous and
+		// authenticated requests so an anonymous-enabled gateway cannot be
+		// used to escape the bucket root with ".." segments.
+		if bucket, hasBucket := bucketFromPath(r.URL.Path); hasBucket {
+			trimmed := strings.TrimPrefix(r.URL.Path, "/"+bucket+"/")
+			if hasDotSegment(trimmed) {
+				deny(w, r, ak, "path traversal is not allowed", start)
 				return
 			}
-			if key.ReadOnly && isWriteMethod(r.Method) {
-				deny(w, r, ak, "key is read-only", start)
+			if key != nil && !key.AllowsBucket(bucket) {
+				deny(w, r, ak, "key is not authorized for bucket "+bucket, start)
 				return
 			}
+		} else if key != nil && key.Buckets != "" {
+			// scoped key: ListBuckets would leak other bucket names
+			deny(w, r, ak, "scoped keys cannot list all buckets", start)
+			return
+		}
+		if key != nil && key.ReadOnly && isWriteMethod(r.Method) {
+			deny(w, r, ak, "key is read-only", start)
+			return
+		}
+		if msg := validateCopySource(key, r); msg != "" {
+			deny(w, r, ak, msg, start)
+			return
+		}
+
+		reqKey := ak
+		if key == nil {
+			if s3KeyStore.size() == 0 {
+				reqKey = "anonymous"
+			} else {
+				reqKey = "invalid"
+			}
+		} else {
 			// key identity for downstream audit / stats
 			r = r.WithContext(contextWithKeyID(r.Context(), key.ID))
 			go op.TouchS3AccessKey(key.ID)
 		}
-
-		reqKey := accessKeyFromRequest(r)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 
@@ -373,4 +391,38 @@ func hasDotSegment(objectName string) bool {
 		}
 	}
 	return false
+}
+
+// validateCopySource checks the x-amz-copy-source header against the
+// caller's bucket scope and rejects traversal in the source key. Returns
+// a non-empty error message when the copy source is not allowed.
+func validateCopySource(key *model.S3AccessKey, r *http.Request) string {
+	src := r.Header.Get("X-Amz-Copy-Source")
+	if src == "" {
+		return ""
+	}
+	if unescaped, err := url.PathUnescape(src); err == nil {
+		src = unescaped
+	}
+	src = strings.TrimPrefix(src, "/")
+	if i := strings.IndexAny(src, "?"); i >= 0 {
+		src = src[:i]
+	}
+	if src == "" {
+		return "invalid copy source"
+	}
+	bucket, object := src, ""
+	if i := strings.Index(src, "/"); i >= 0 {
+		bucket, object = src[:i], src[i+1:]
+	}
+	if bucket == "" || object == "" {
+		return "invalid copy source"
+	}
+	if hasDotSegment(object) {
+		return "copy source path traversal is not allowed"
+	}
+	if key != nil && !key.AllowsBucket(bucket) {
+		return "key is not authorized for source bucket " + bucket
+	}
+	return ""
 }

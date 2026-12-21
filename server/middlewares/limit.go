@@ -2,6 +2,7 @@ package middlewares
 
 import (
 	"io"
+	"net/http"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/gin-gonic/gin"
@@ -9,12 +10,15 @@ import (
 
 func MaxAllowed(n int) gin.HandlerFunc {
 	sem := make(chan struct{}, n)
-	acquire := func() { sem <- struct{}{} }
-	release := func() { <-sem }
 	return func(c *gin.Context) {
-		acquire()
-		defer release()
-		c.Next()
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+			c.Next()
+		case <-c.Request.Context().Done():
+			c.AbortWithStatus(http.StatusServiceUnavailable)
+			return
+		}
 	}
 }
 

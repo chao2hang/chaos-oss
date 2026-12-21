@@ -9,6 +9,10 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 )
 
 // TestBackend_MetaRoundTrip verifies that custom metadata stored at
@@ -24,8 +28,8 @@ func TestBackend_MetaRoundTrip(t *testing.T) {
 	}
 	fp := "/test/path/file"
 	custom := map[string]string{
-		"X-Amz-Meta-Custom":    "value",
-		"Content-Type":         "application/json",
+		"X-Amz-Meta-Custom":     "value",
+		"Content-Type":          "application/json",
 		"X-Amz-Meta-Request-Id": "abc-123",
 	}
 	b.meta.Store(fp, custom)
@@ -364,4 +368,76 @@ func TestSplitUnhealthyPaths(t *testing.T) {
 	}
 }
 
+// A cancelled request must abort fanOutPut promptly even when the
+// per-path timeout is disabled and a driver ignores ctx.
+func TestFanOutPut_RespectsRequestContextCancel(t *testing.T) {
+	silenceReplicateLogs(t)
+	probeRegistry.Delete("ctx-bucket")
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	stubPutOnePath(t, func(ctx context.Context, basePath, objectName string, meta map[string]string, mtime time.Time, size int64, cachePath string) error {
+		<-block
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	results := fanOutPut(ctx, "ctx-bucket", []string{"/hang"}, "obj", nil, time.Now(), 0, "", PolicyAny, 0)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("fanOutPut took %v after request cancellation", elapsed)
+	}
+	if len(results) != 1 || !errors.Is(results[0].err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %+v", results)
+	}
+}
 
+// DeleteObject must be bounded by the per-path deadline even when a
+// storage driver ignores ctx, and must not hang behind replication queue
+// bookkeeping.
+func TestDeleteObject_HardDeadlineBoundsHungDriver(t *testing.T) {
+	silenceReplicateLogs(t)
+	oldBuckets, _ := op.Cache.GetSetting(conf.S3Buckets)
+	oldTimeout, _ := op.Cache.GetSetting(conf.S3PutPathTimeoutSeconds)
+	op.Cache.SetSetting(conf.S3Buckets, &model.SettingItem{
+		Key:   conf.S3Buckets,
+		Value: `[{"name":"del-bucket","paths":["/fake/a","/fake/b"],"policy":"any"}]`,
+	})
+	op.Cache.SetSetting(conf.S3PutPathTimeoutSeconds, &model.SettingItem{
+		Key:   conf.S3PutPathTimeoutSeconds,
+		Value: "1",
+	})
+	t.Cleanup(func() {
+		if oldBuckets != nil {
+			op.Cache.SetSetting(conf.S3Buckets, oldBuckets)
+		} else {
+			op.Cache.SetSetting(conf.S3Buckets, &model.SettingItem{Key: conf.S3Buckets, Value: ""})
+		}
+		if oldTimeout != nil {
+			op.Cache.SetSetting(conf.S3PutPathTimeoutSeconds, oldTimeout)
+		} else {
+			op.Cache.SetSetting(conf.S3PutPathTimeoutSeconds, &model.SettingItem{Key: conf.S3PutPathTimeoutSeconds, Value: "60"})
+		}
+	})
+	block := make(chan struct{})
+	var calls int32
+	oldRemove := removeOnePathFn
+	removeOnePathFn = func(ctx context.Context, fp string) error {
+		calls++
+		<-block
+		return nil
+	}
+	t.Cleanup(func() {
+		removeOnePathFn = oldRemove
+		close(block)
+	})
+	b := newBackend().(*s3Backend)
+	start := time.Now()
+	_, err := b.DeleteObject(context.Background(), "del-bucket", "obj")
+	elapsed := time.Since(start)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("DeleteObject took %v, exceeded deadline+margin", elapsed)
+	}
+}

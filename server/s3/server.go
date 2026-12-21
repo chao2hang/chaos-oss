@@ -24,8 +24,11 @@ func NewServer(ctx context.Context) (h http.Handler, err error) {
 	)
 
 	// gatekeeper: per-key permissions + audit + metrics, wrapping the
-	// redirect handler (so direct-link redirects are policed too)
-	return gatekeeper(redirectHandler(faker.Server())), nil
+	// redirect handler (so direct-link redirects are policed too). The
+	// chunked middleware sits inside gatekeeper so SigV4 verification
+	// sees the original streaming headers/body, then gofakes3 receives a
+	// Content-Length-delimited decoded body.
+	return gatekeeper(redirectHandler(chunkedUploadMiddleware(faker.Server()))), nil
 }
 
 // Stats returns a snapshot of the S3 gateway counters (admin API).

@@ -352,6 +352,9 @@ func (b *s3Backend) PutObject(
 	meta map[string]string,
 	input io.Reader, size int64,
 ) (result gofakes3.PutObjectResult, err error) {
+	if hasDotSegment(objectName) {
+		return result, fmt.Errorf("invalid object name %q", objectName)
+	}
 	bucket, err := getBucketByName(bucketName)
 	if err != nil {
 		return result, err
@@ -413,6 +416,13 @@ func (b *s3Backend) PutObject(
 	// hanging drive cannot stall an otherwise healthy write.
 	syncPaths, breakerSkipped := splitUnhealthyPaths(bucketName, paths, policy)
 	results := fanOutPut(ctx, bucketName, syncPaths, objectName, meta, mtime, size, cachePath, policy, putPathTimeout(size))
+
+	// A client-disconnected/cancelled request must not be treated as a
+	// partial success that gets queued for background replication: the
+	// upload was aborted. Surface the cancellation instead.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return result, ctxErr
+	}
 
 	// All paths failed: report the first error so the client knows the
 	// upload didn't land anywhere.
@@ -570,7 +580,7 @@ func fanOutPut(
 		return results
 	}
 	for i, p := range paths {
-		results[i] = putResult{path: p, err: context.Canceled}
+		results[i] = putResult{path: p, err: errPathPending}
 	}
 
 	// cancelCtx is cancelled by the first PolicyAll failure so that
@@ -637,7 +647,7 @@ func fanOutPut(
 				probe := probesFor(probeBucket).get(p)
 				if err == nil {
 					probe.recordSuccess(time.Since(start))
-				} else if !errors.Is(err, context.Canceled) {
+				} else if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 					probe.recordFailure()
 				}
 			}
@@ -666,16 +676,32 @@ func fanOutPut(
 	// stamp whatever is still unfinished and return. Stragglers unwind in
 	// the background via cancelCtx (released by the deferred cancel above)
 	// and self-report to the probe once they eventually return.
-	stampUnfinished := func() {
+	stampUnfinished := func(reason error, pathTimeout bool) {
+		if reason == nil {
+			reason = context.Canceled
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		for i := range results {
-			if results[i].err == context.Canceled { // untouched sentinel slot
-				results[i].err = fmt.Errorf("%w: replication write to %s exceeded %s",
-					context.DeadlineExceeded, paths[i], perPathTimeout)
-				if probeBucket != "" {
-					probesFor(probeBucket).get(paths[i]).recordFailure()
+			if results[i].err == errPathPending { // untouched sentinel slot
+				if pathTimeout {
+					results[i].err = fmt.Errorf("%w: replication write to %s exceeded %s",
+						context.DeadlineExceeded, paths[i], perPathTimeout)
+					if probeBucket != "" {
+						probesFor(probeBucket).get(paths[i]).recordFailure()
+					}
+				} else {
+					results[i].err = reason
 				}
+			}
+		}
+	}
+	finalizePending := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for i := range results {
+			if results[i].err == errPathPending {
+				results[i].err = context.Canceled
 			}
 		}
 	}
@@ -692,18 +718,28 @@ func fanOutPut(
 			// gracefully on cancelCtx, but do not hold the client hostage if a driver hangs.
 			select {
 			case <-done:
+			case <-ctx.Done():
+				cancel()
+				stampUnfinished(ctx.Err(), false)
 			case <-time.After(2 * time.Second):
 			}
+		case <-ctx.Done():
+			cancel()
+			stampUnfinished(ctx.Err(), false)
 		case <-overallC:
-			stampUnfinished()
+			stampUnfinished(context.DeadlineExceeded, true)
 		}
 	} else {
 		select {
 		case <-done:
+		case <-ctx.Done():
+			cancel()
+			stampUnfinished(ctx.Err(), false)
 		case <-overallC:
-			stampUnfinished()
+			stampUnfinished(context.DeadlineExceeded, true)
 		}
 	}
+	finalizePending()
 
 	mu.Lock()
 	out := make([]putResult, len(results))
@@ -717,6 +753,12 @@ type putResult struct {
 	path string
 	err  error
 }
+
+// errPathPending marks a fan-out result slot whose per-path goroutine has
+// not reported back yet. It is a private sentinel (never returned by
+// putOnePath) so timeout stamping cannot confuse an untouched slot with
+// a genuine context.Canceled returned by a canceled driver.
+var errPathPending = errors.New("fan-out path write still in flight")
 
 func firstErr(results []putResult) error {
 	for _, r := range results {
@@ -896,7 +938,19 @@ func (b *s3Backend) DeleteObject(ctx context.Context, bucketName, objectName str
 	return result, b.deleteObject(ctx, bucketName, objectName)
 }
 
+// removeOnePathFn is the single-path delete primitive used by
+// deleteObject. It is a package-level hook so tests can simulate a
+// hanging storage driver without configuring real mounts/settings.
+var removeOnePathFn = func(ctx context.Context, fp string) error {
+	fmeta, _ := op.GetNearestMeta(fp)
+	c := context.WithValue(ctx, conf.MetaKey, fmeta)
+	return fs.Remove(c, fp)
+}
+
 func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName string) error {
+	if hasDotSegment(objectName) {
+		return fmt.Errorf("invalid object name %q", objectName)
+	}
 	repWorker.Cancel(bucketName, objectName)
 	bucket, err := getBucketByName(bucketName)
 	if err != nil {
@@ -911,21 +965,46 @@ func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName str
 		err error
 	}
 	results := make([]result, len(paths))
+	timeout := putPathTimeout(0)
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var wg sync.WaitGroup
 	for i, p := range paths {
 		wg.Add(1)
 		go func(i int, p string) {
 			defer wg.Done()
+			c := cancelCtx
+			if timeout > 0 {
+				var pcancel context.CancelFunc
+				c, pcancel = context.WithTimeout(cancelCtx, timeout)
+				defer pcancel()
+			}
 			fp := path.Join(p, objectName)
 			b.meta.Delete(fp)
-			fmeta, _ := op.GetNearestMeta(fp)
-			c := context.WithValue(ctx, conf.MetaKey, fmeta)
-			if rmErr := fs.Remove(c, fp); rmErr != nil && !errs.IsObjectNotFound(rmErr) && !errs.IsNotFoundError(rmErr) {
+			if rmErr := removeOnePathFn(c, fp); rmErr != nil && !errs.IsObjectNotFound(rmErr) && !errs.IsNotFoundError(rmErr) {
 				results[i] = result{err: rmErr}
 			}
 		}(i, p)
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	var timerC <-chan time.Time
+	if timeout > 0 {
+		timerC = time.After(timeout + overallWaitMargin(timeout))
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		cancel()
+		return ctx.Err()
+	case <-timerC:
+		cancel()
+		return fmt.Errorf("%w: delete of %s exceeded %s", context.DeadlineExceeded, objectName, timeout)
+	}
 
 	for _, r := range results {
 		if r.err != nil {
@@ -963,6 +1042,9 @@ func (b *s3Backend) BucketExists(ctx context.Context, name string) (exists bool,
 // the best-ranked path of srcBucket; the destination is fanned out to
 // every path of dstBucket using the same fan-out policy as PutObject.
 func (b *s3Backend) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string, meta map[string]string) (result gofakes3.CopyObjectResult, err error) {
+	if hasDotSegment(srcKey) || hasDotSegment(dstKey) {
+		return result, fmt.Errorf("invalid object name")
+	}
 	if srcBucket == dstBucket && srcKey == dstKey {
 		return result, nil
 	}
@@ -1045,6 +1127,9 @@ func (b *s3Backend) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket
 		return result, gofakes3.ErrNoSuchBucket
 	}
 	results := fanOutPut(ctx, dstBucket, paths, dstKey, meta, srcNode.ModTime(), srcObj.Size, cachePath, dstB.writePolicy(), putPathTimeout(srcObj.Size))
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return result, ctxErr
+	}
 
 	allFailed := true
 	for _, r := range results {

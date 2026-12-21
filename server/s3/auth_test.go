@@ -366,6 +366,50 @@ func TestS3ErrorXMLEscaping(t *testing.T) {
 	}
 }
 
+func TestGatekeeperAnonymousRejectsTraversal(t *testing.T) {
+	setTestKeys(t, map[string]*model.S3AccessKey{})
+	setAnonymousAllowed(t, true)
+	nextCalled := false
+	h := newGatekeptHandler(&nextCalled)
+
+	req := httptest.NewRequest(http.MethodGet, "/bucket/obj", nil)
+	req.URL.Path = "/bucket/a/../secret"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for anonymous traversal, got %d", rec.Code)
+	}
+	if nextCalled {
+		t.Fatal("next handler must not run for anonymous traversal")
+	}
+}
+
+func TestValidateCopySource(t *testing.T) {
+	key := &model.S3AccessKey{Buckets: "b1"}
+	cases := []struct {
+		name, src string
+		key       *model.S3AccessKey
+		want      bool
+	}{
+		{"same bucket allowed", "/b1/obj", key, false},
+		{"encoded backslash-free key allowed", "/b1/a%20b", key, false},
+		{"other bucket denied for scoped key", "/b2/obj", key, true},
+		{"traversal denied", "/b1/a/../secret", key, true},
+		{"encoded traversal denied", "/b1/a%2F..%2Fsecret", key, true},
+		{"unscoped key other bucket allowed", "/b2/obj", &model.S3AccessKey{}, false},
+		{"anonymous traversal denied", "/b1/a/../secret", nil, true},
+		{"malformed empty bucket", "/", key, true},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodPut, "/b1/dst", nil)
+		req.Header.Set("X-Amz-Copy-Source", tc.src)
+		got := validateCopySource(tc.key, req) != ""
+		if got != tc.want {
+			t.Errorf("%s: got denied=%v want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestDenyRecordsForbidden(t *testing.T) {
 	start := time.Now()
 	rec := httptest.NewRecorder()

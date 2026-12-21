@@ -97,8 +97,7 @@ func directUploadURL(r *http.Request) (string, bool) {
 	if hasNonObjectQuery(r) || !s3RequestAuthorized(r) {
 		return "", false
 	}
-	if r.Header.Get("X-Amz-Copy-Source") != "" ||
-		r.Header.Get("X-Amz-Content-Sha256") == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
+	if r.Header.Get("X-Amz-Copy-Source") != "" || isStreamingPayloadRequest(r) {
 		return "", false
 	}
 	bucketName, objectName, ok := parseObjectPath(r.URL.Path)

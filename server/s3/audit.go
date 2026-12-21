@@ -41,13 +41,13 @@ func recordAudit(r *http.Request, accessKey string, status int, bytes int64, sta
 	// annotate the interesting sub-actions
 	q := r.URL.Query()
 	switch {
-	case r.Method == http.MethodGet && q.Get("uploads") != "":
+	case r.Method == http.MethodGet && q.Has("uploads"):
 		action = "LIST_MULTIPART"
-	case r.Method == http.MethodPost && q.Get("uploads") != "":
+	case r.Method == http.MethodPost && q.Has("uploads"):
 		action = "MPU_INIT"
-	case r.Method == http.MethodPost && q.Get("uploadId") != "":
+	case r.Method == http.MethodPost && q.Has("uploadId"):
 		action = "MPU_COMPLETE"
-	case r.Method == http.MethodDelete && q.Get("uploadId") != "":
+	case r.Method == http.MethodDelete && q.Has("uploadId"):
 		action = "MPU_ABORT"
 	case r.Method == http.MethodDelete && object != "" && strings.HasSuffix(r.URL.Path, "/"):
 		action = "DELETE_PREFIX"
