@@ -41,6 +41,44 @@ func (f *FileStream) GetSize() int64 {
 	return f.Obj.GetSize()
 }
 
+// SetCtx sets the stream context if one is not already set.
+func (f *FileStream) SetCtx(ctx context.Context) {
+	if f.Ctx == nil {
+		f.Ctx = ctx
+	}
+}
+
+func (f *FileStream) getCtx() context.Context {
+	return f.Ctx
+}
+
+func (f *FileStream) Read(p []byte) (int, error) {
+	if f.Ctx != nil {
+		if err := f.Ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := f.Reader.Read(p)
+	if err != nil && f.Ctx != nil {
+		if ctxErr := f.Ctx.Err(); ctxErr != nil {
+			return n, ctxErr
+		}
+	}
+	return n, err
+}
+
+func (f *FileStream) sourceClosers() []io.Closer {
+	var closers []io.Closer
+	add := func(r any) {
+		if c, ok := r.(io.Closer); ok && c != nil {
+			closers = append(closers, c)
+		}
+	}
+	add(f.Reader)
+	add(f.oriReader)
+	return closers
+}
+
 func (f *FileStream) GetMimetype() string {
 	return f.Mimetype
 }
@@ -63,6 +101,14 @@ func (f *FileStream) SetExist(obj model.Obj) {
 // CacheFullAndWriter save all data into tmpFile or memory.
 // It's not thread-safe!
 func (f *FileStream) CacheFullAndWriter(up *model.UpdateProgress, writer io.Writer) (model.File, error) {
+	ctx := f.Ctx
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		stop := closeOnCancel(ctx, f.sourceClosers())
+		defer stop()
+	}
 	if cache := f.GetFile(); cache != nil {
 		_, err := cache.Seek(0, io.SeekStart)
 		if err != nil {
@@ -71,7 +117,7 @@ func (f *FileStream) CacheFullAndWriter(up *model.UpdateProgress, writer io.Writ
 		if writer == nil {
 			return cache, nil
 		}
-		reader := f.Reader
+		reader := readerWithCtx(ctx, f.Reader)
 		if up != nil {
 			cacheProgress := model.UpdateProgressWithRange(*up, 0, 50)
 			*up = model.UpdateProgressWithRange(*up, 50, 100)
@@ -88,12 +134,15 @@ func (f *FileStream) CacheFullAndWriter(up *model.UpdateProgress, writer io.Writ
 			_, err = cache.Seek(0, io.SeekStart)
 		}
 		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
 		return cache, nil
 	}
 
-	reader := f.Reader
+	reader := readerWithCtx(ctx, f.Reader)
 	if f.peek != nil {
 		f.peek.Seek(0, io.SeekStart)
 		if writer != nil {
@@ -103,7 +152,7 @@ func (f *FileStream) CacheFullAndWriter(up *model.UpdateProgress, writer io.Writ
 			}
 			f.peek.Seek(0, io.SeekStart)
 		}
-		reader = f.oriReader
+		reader = readerWithCtx(ctx, f.oriReader)
 	}
 	if writer != nil {
 		reader = io.TeeReader(reader, writer)
@@ -120,10 +169,16 @@ func (f *FileStream) CacheFullAndWriter(up *model.UpdateProgress, writer io.Writ
 			f.Reader = br
 			return br, nil
 		} else if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
 		tmpF, err := utils.CreateTempFile(io.MultiReader(br, reader), 0)
 		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
 		f.Add(utils.CloseFunc(func() error {
@@ -161,7 +216,11 @@ func (f *FileStream) CacheFullAndWriter(up *model.UpdateProgress, writer io.Writ
 	} else {
 		f.Reader = reader
 	}
-	return f.ensureCache(f.GetSize())
+	cache, err := f.ensureCache(f.GetSize())
+	if err != nil && ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return cache, err
 }
 
 func (f *FileStream) GetFile() model.File {
@@ -175,6 +234,14 @@ func (f *FileStream) GetFile() model.File {
 // 当读取的边界超过内部设置大小后会缓存整个流。
 // 流未缓存时线程不完全
 func (f *FileStream) RangeRead(httpRange http_range.Range) (io.Reader, error) {
+	ctx := f.Ctx
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		stop := closeOnCancel(ctx, f.sourceClosers())
+		defer stop()
+	}
 	if httpRange.Length < 0 || httpRange.Start+httpRange.Length > f.GetSize() {
 		httpRange.Length = f.GetSize() - httpRange.Start
 	}
@@ -184,6 +251,9 @@ func (f *FileStream) RangeRead(httpRange http_range.Range) (io.Reader, error) {
 
 	cache, err := f.ensureCache(httpRange.Start + httpRange.Length)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 
@@ -196,6 +266,11 @@ func (f *FileStream) RangeRead(httpRange http_range.Range) (io.Reader, error) {
 
 // 确保指定大小的数据被缓存
 func (f *FileStream) ensureCache(size int64) (model.File, error) {
+	if f.Ctx != nil {
+		if err := f.Ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if f.peek == nil {
 		blockSize := min(size, f.GetSize(), int64(conf.MaxBlockLimit))
 		var err error
@@ -212,9 +287,12 @@ func (f *FileStream) ensureCache(size int64) (model.File, error) {
 	if size <= 0 {
 		return f.peek, nil
 	}
-	written, err := f.hc.CopyFromN(f.oriReader, size)
+	written, err := f.hc.CopyFromN(readerWithCtx(f.Ctx, f.oriReader), size)
 	if written != size {
 		f.hc.RewindBySize(uint64(size - written))
+		if f.Ctx != nil && f.Ctx.Err() != nil {
+			return nil, f.Ctx.Err()
+		}
 		return nil, fmt.Errorf("failed to read all data: (expect =%d, actual =%d) %w", size, written, err)
 	}
 	if f.peek.Size() >= f.GetSize() {
@@ -273,6 +351,11 @@ func NewSeekableStream(fs *FileStream, link *model.Link) (*SeekableStream, error
 // 如果使用缓存或者rangeReader读取指定范围的数据，是线程安全的
 // 其他特性继承自FileStream.RangeRead
 func (ss *SeekableStream) RangeRead(httpRange http_range.Range) (io.Reader, error) {
+	if ss.Ctx != nil {
+		if err := ss.Ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if ss.GetFile() == nil && ss.rangeReader != nil {
 		rc, err := ss.rangeReader.RangeRead(ss.Ctx, httpRange)
 		if err != nil {
@@ -293,6 +376,11 @@ func (ss *SeekableStream) Read(p []byte) (n int, err error) {
 }
 
 func (ss *SeekableStream) generateReader() error {
+	if ss.Ctx != nil {
+		if err := ss.Ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if ss.Reader == nil {
 		if ss.rangeReader == nil {
 			return fmt.Errorf("illegal seekableStream")
@@ -344,7 +432,12 @@ type ReaderUpdatingProgress struct {
 func (r *ReaderUpdatingProgress) Read(p []byte) (n int, err error) {
 	n, err = r.Reader.Read(p)
 	r.offset += n
-	r.UpdateProgress(math.Min(100.0, float64(r.offset)/float64(r.Reader.GetSize())*100.0))
+	size := r.Reader.GetSize()
+	if size <= 0 {
+		r.UpdateProgress(100.0)
+	} else {
+		r.UpdateProgress(math.Min(100.0, float64(r.offset)/float64(size)*100.0))
+	}
 	return n, err
 }
 

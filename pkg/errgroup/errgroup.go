@@ -64,17 +64,25 @@ type Lifecycle struct {
 }
 
 func (g *Group) GoWithLifecycle(lifecycle Lifecycle) {
+	ordered := false
 	if g.startChan != nil {
 		select {
 		case <-g.ctx.Done():
 			return
 		case g.startChan <- token{}:
+			ordered = true
 		}
 	}
 
 	if g.sem != nil {
 		select {
 		case <-g.ctx.Done():
+			if ordered {
+				// Release the ordering token acquired above; otherwise later
+				// callers (or a Group that is not cancelled yet) can block
+				// forever on startChan.
+				<-g.startChan
+			}
 			return
 		case g.sem <- token{}:
 		}
@@ -83,14 +91,21 @@ func (g *Group) GoWithLifecycle(lifecycle Lifecycle) {
 	g.wg.Add(1)
 	go func() {
 		defer g.done()
+		releaseStart := func() {
+			if ordered {
+				<-g.startChan
+				ordered = false
+			}
+		}
+		// Ensure the ordering token is released even if Before panics or
+		// returns an error (the error path never reaches Do).
+		defer releaseStart()
 		var err error
 		if lifecycle.Before != nil {
 			err = lifecycle.Before(g.ctx)
 		}
+		releaseStart()
 		if err == nil {
-			if g.startChan != nil {
-				<-g.startChan
-			}
 			err = retry.Do(func() error { return lifecycle.Do(g.ctx) }, g.opts...)
 		}
 		if lifecycle.After != nil {
@@ -109,8 +124,13 @@ func (g *Group) GoWithLifecycle(lifecycle Lifecycle) {
 }
 
 func (g *Group) TryGo(f func(ctx context.Context) error) bool {
+	if g.ctx.Err() != nil {
+		return false
+	}
 	if g.sem != nil {
 		select {
+		case <-g.ctx.Done():
+			return false
 		case g.sem <- token{}:
 		default:
 			return false

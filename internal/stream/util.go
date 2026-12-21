@@ -151,8 +151,15 @@ type ReaderWithCtx struct {
 }
 
 func (r *ReaderWithCtx) Read(p []byte) (n int, err error) {
-	if utils.IsCanceled(r.Ctx) {
-		return 0, r.Ctx.Err()
+	if r.Ctx != nil {
+		if err := r.Ctx.Err(); err != nil {
+			return 0, err
+		}
+		n, err = r.Reader.Read(p)
+		if err != nil && r.Ctx.Err() != nil {
+			return n, r.Ctx.Err()
+		}
+		return n, err
 	}
 	return r.Reader.Read(p)
 }
@@ -160,6 +167,56 @@ func (r *ReaderWithCtx) Read(p []byte) (n int, err error) {
 func (r *ReaderWithCtx) Close() error {
 	if c, ok := r.Reader.(io.Closer); ok {
 		return c.Close()
+	}
+	return nil
+}
+
+func readerWithCtx(ctx context.Context, r io.Reader) io.Reader {
+	if ctx == nil || r == nil {
+		return r
+	}
+	if rwc, ok := r.(*ReaderWithCtx); ok && rwc.Ctx == ctx {
+		return r
+	}
+	return &ReaderWithCtx{Reader: r, Ctx: ctx}
+}
+
+func closeOnCancel(ctx context.Context, closers []io.Closer) func() {
+	if ctx == nil || len(closers) == 0 {
+		return func() {}
+	}
+	stop := context.AfterFunc(ctx, func() {
+		for _, c := range closers {
+			_ = c.Close()
+		}
+	})
+	return func() { stop() }
+}
+
+func fileStreamCtx(file model.FileStreamer) context.Context {
+	if cp, ok := file.(interface{ getCtx() context.Context }); ok {
+		return cp.getCtx()
+	}
+	return nil
+}
+
+func fileSourceClosers(file model.FileStreamer) []io.Closer {
+	switch f := file.(type) {
+	case *FileStream:
+		return f.sourceClosers()
+	case *SeekableStream:
+		return f.FileStream.sourceClosers()
+	default:
+		if c, ok := file.(io.Closer); ok {
+			return []io.Closer{c}
+		}
+		return nil
+	}
+}
+
+func prepareFileRead(file model.FileStreamer) error {
+	if ss, ok := file.(*SeekableStream); ok {
+		return ss.generateReader()
 	}
 	return nil
 }
@@ -187,8 +244,16 @@ func NewStreamSectionReader(file model.FileStreamer, sectionSize int, up *model.
 		return &cachedSectionReader{file.GetFile()}, nil
 	}
 
-	blockSize := min(uint64(sectionSize), uint64(file.GetSize()), conf.MaxBlockLimit)
-	hc, err := hcache.NewHybridCache(blockSize, uint64(file.GetSize()))
+	size := file.GetSize()
+	var blockSize uint64
+	var maxMemorySize uint64
+	if size < 0 {
+		blockSize = min(uint64(sectionSize), conf.MaxBlockLimit)
+	} else {
+		blockSize = min(uint64(sectionSize), uint64(size), conf.MaxBlockLimit)
+		maxMemorySize = uint64(size)
+	}
+	hc, err := hcache.NewHybridCache(blockSize, maxMemorySize)
 	if err != nil {
 		return nil, err
 	}
@@ -221,9 +286,26 @@ func (ss *hybridSectionReader) DiscardSection(off int64, length int64) error {
 	if off != ss.fileOffset {
 		return fmt.Errorf("stream not cached: request offset %d != current offset %d", off, ss.fileOffset)
 	}
+	ctx := fileStreamCtx(ss.file)
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := prepareFileRead(ss.file); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		stop := closeOnCancel(ctx, fileSourceClosers(ss.file))
+		defer stop()
+	}
 	n, err := utils.CopyWithBufferN(io.Discard, ss.file, length)
 	ss.fileOffset += n
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("failed to skip data: (expect =%d, actual =%d) %w", length, n, err)
 	}
 	return nil
@@ -239,12 +321,32 @@ func (ss *hybridSectionReader) GetSectionReader(off, length int64) (io.ReadSeeke
 	if off != ss.fileOffset {
 		return nil, fmt.Errorf("stream not cached: request offset %d != current offset %d", off, ss.fileOffset)
 	}
+	ctx := fileStreamCtx(ss.file)
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := prepareFileRead(ss.file); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		stop := closeOnCancel(ctx, fileSourceClosers(ss.file))
+		defer stop()
+	}
 	b := ss.get()
 	if b == nil {
 		offset := int64(ss.hc.Size())
 		written, err := ss.hc.CopyFromN(ss.file, length)
 		ss.fileOffset += written
 		if written != length {
+			if length > written {
+				ss.hc.RewindBySize(uint64(length - written))
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("failed to read all data: (expect =%d, actual =%d) %w", length, written, err)
 		}
 		b = buffer.NewBlockAdapter(
@@ -259,6 +361,9 @@ func (ss *hybridSectionReader) GetSectionReader(off, length int64) (io.ReadSeeke
 		written, err := utils.CopyWithBufferN(ws, ss.file, length)
 		ss.fileOffset += written
 		if written != length {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("failed to read all data: (expect =%d, actual =%d) %w", length, written, err)
 		}
 	}
