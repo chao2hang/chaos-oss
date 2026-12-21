@@ -343,13 +343,15 @@ func (y *Cloud189PC) torrentFollowCopy(srcFolderId string, srcFileName string, d
 	isFamily := y.isFamily()
 
 	go func() {
-		torrentFile, err := y.findFileByName(context.Background(), torrentName, srcFolderId, isFamily)
+		ctx, cancel := context.WithTimeout(context.Background(), DefaultBatchTaskTimeout)
+		defer cancel()
+		torrentFile, err := y.findFileByName(ctx, torrentName, srcFolderId, isFamily)
 		if err != nil {
 			utils.Log.Debugf("查找 torrent 文件失败（跟随复制）: %v", err)
 			return
 		}
 		// 复制 torrent 文件到目标目录
-		resp, copyErr := y.CreateBatchTask("COPY", IF(isFamily, y.FamilyID, ""), dstDir.GetID(),
+		resp, copyErr := y.CreateBatchTaskContext(ctx, "COPY", IF(isFamily, y.FamilyID, ""), dstDir.GetID(),
 			map[string]string{"targetFileName": dstDir.GetName()},
 			BatchTaskInfo{
 				FileId:   torrentFile.GetID(),
@@ -360,7 +362,7 @@ func (y *Cloud189PC) torrentFollowCopy(srcFolderId string, srcFileName string, d
 			utils.Log.Warnf("跟随复制 torrent 文件失败: %v", copyErr)
 			return
 		}
-		if err = y.WaitBatchTask("COPY", resp.TaskID, time.Second); err != nil {
+		if err = y.WaitBatchTaskContext(ctx, "COPY", resp.TaskID, time.Second); err != nil {
 			utils.Log.Warnf("等待跟随复制 torrent 文件失败: %v", err)
 		}
 	}()
@@ -381,13 +383,15 @@ func (y *Cloud189PC) torrentFollowMove(srcFolderId string, srcFileName string, d
 	isFamily := y.isFamily()
 
 	go func() {
-		torrentFile, err := y.findFileByName(context.Background(), torrentName, srcFolderId, isFamily)
+		ctx, cancel := context.WithTimeout(context.Background(), DefaultBatchTaskTimeout)
+		defer cancel()
+		torrentFile, err := y.findFileByName(ctx, torrentName, srcFolderId, isFamily)
 		if err != nil {
 			utils.Log.Debugf("查找 torrent 文件失败（跟随移动）: %v", err)
 			return
 		}
 		// 移动 torrent 文件到目标目录
-		resp, moveErr := y.CreateBatchTask("MOVE", IF(isFamily, y.FamilyID, ""), dstDir.GetID(),
+		resp, moveErr := y.CreateBatchTaskContext(ctx, "MOVE", IF(isFamily, y.FamilyID, ""), dstDir.GetID(),
 			map[string]string{"targetFileName": dstDir.GetName()},
 			BatchTaskInfo{
 				FileId:   torrentFile.GetID(),
@@ -398,7 +402,7 @@ func (y *Cloud189PC) torrentFollowMove(srcFolderId string, srcFileName string, d
 			utils.Log.Warnf("跟随移动 torrent 文件失败: %v", moveErr)
 			return
 		}
-		if err = y.WaitBatchTask("MOVE", resp.TaskID, time.Millisecond*400); err != nil {
+		if err = y.WaitBatchTaskContext(ctx, "MOVE", resp.TaskID, time.Millisecond*400); err != nil {
 			utils.Log.Warnf("等待跟随移动 torrent 文件失败: %v", err)
 		}
 	}()
@@ -420,7 +424,9 @@ func (y *Cloud189PC) torrentFollowRename(folderId string, oldFileName string, ne
 	isFamily := y.isFamily()
 
 	go func() {
-		torrentFile, err := y.findFileByName(context.Background(), oldTorrentName, folderId, isFamily)
+		ctx, cancel := context.WithTimeout(context.Background(), DefaultBatchTaskTimeout)
+		defer cancel()
+		torrentFile, err := y.findFileByName(ctx, oldTorrentName, folderId, isFamily)
 		if err != nil {
 			utils.Log.Debugf("查找 torrent 文件失败（跟随重命名）: %v", err)
 			return
@@ -440,7 +446,7 @@ func (y *Cloud189PC) torrentFollowRename(folderId string, oldFileName string, ne
 		queryParam["destFileName"] = newTorrentName
 
 		_, renameErr := y.request(fullUrl, method, func(req *resty.Request) {
-			req.SetContext(context.Background()).SetQueryParams(queryParam)
+			req.SetContext(ctx).SetQueryParams(queryParam)
 		}, nil, &RenameResp{}, isFamily)
 		if renameErr != nil {
 			utils.Log.Warnf("跟随重命名 torrent 文件失败: %v", renameErr)

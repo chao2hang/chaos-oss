@@ -1380,20 +1380,20 @@ func (y *Cloud189PC) cleanFamilyTransfer(ctx context.Context) error {
 
 		if len(tasks) > 0 {
 			// 删除
-			resp, err := y.CreateBatchTask("DELETE", y.FamilyID, "", nil, tasks...)
+			resp, err := y.CreateBatchTaskContext(ctx, "DELETE", y.FamilyID, "", nil, tasks...)
 			if err != nil {
 				return err
 			}
-			err = y.WaitBatchTask("DELETE", resp.TaskID, time.Second)
+			err = y.WaitBatchTaskContext(ctx, "DELETE", resp.TaskID, time.Second)
 			if err != nil {
 				return err
 			}
 			// 永久删除
-			resp, err = y.CreateBatchTask("CLEAR_RECYCLE", y.FamilyID, "", nil, tasks...)
+			resp, err = y.CreateBatchTaskContext(ctx, "CLEAR_RECYCLE", y.FamilyID, "", nil, tasks...)
 			if err != nil {
 				return err
 			}
-			err = y.WaitBatchTask("CLEAR_RECYCLE", resp.TaskID, time.Second)
+			err = y.WaitBatchTaskContext(ctx, "CLEAR_RECYCLE", resp.TaskID, time.Second)
 			return err
 		}
 	}
@@ -1444,7 +1444,7 @@ func (y *Cloud189PC) SaveFamilyFileToPersonCloud(ctx context.Context, familyId s
 		FileName: srcObj.GetName(),
 		IsFolder: BoolToNumber(srcObj.IsDir()),
 	}
-	resp, err := y.CreateBatchTask("COPY", familyId, dstDir.GetID(), map[string]string{
+	resp, err := y.CreateBatchTaskContext(ctx, "COPY", familyId, dstDir.GetID(), map[string]string{
 		"groupId":  "null",
 		"copyType": "2",
 		"shareId":  "null",
@@ -1453,23 +1453,15 @@ func (y *Cloud189PC) SaveFamilyFileToPersonCloud(ctx context.Context, familyId s
 		return err
 	}
 
-	for {
-		state, err := y.CheckBatchTask("COPY", resp.TaskID)
-		if err != nil {
-			return err
-		}
-		switch state.TaskStatus {
-		case 2:
+	return waitBatchTaskWithContext(ctx, "COPY", resp.TaskID, 400*time.Millisecond, DefaultBatchTaskTimeout,
+		func(ctx context.Context) (*BatchTaskStateResp, error) {
+			return y.CheckBatchTaskContext(ctx, "COPY", resp.TaskID)
+		},
+		func(ctx context.Context) error {
 			task.DealWay = IF(overwrite, 3, 2)
 			// 冲突时覆盖文件
-			if err := y.ManageBatchTask("COPY", resp.TaskID, dstDir.GetID(), task); err != nil {
-				return err
-			}
-		case 4:
-			return nil
-		}
-		time.Sleep(time.Millisecond * 400)
-	}
+			return y.ManageBatchTaskContext(ctx, "COPY", resp.TaskID, dstDir.GetID(), task)
+		})
 }
 
 // 永久删除文件
@@ -1480,20 +1472,20 @@ func (y *Cloud189PC) Delete(ctx context.Context, familyId string, srcObj model.O
 		IsFolder: BoolToNumber(srcObj.IsDir()),
 	}
 	// 删除源文件
-	resp, err := y.CreateBatchTask("DELETE", familyId, "", nil, task)
+	resp, err := y.CreateBatchTaskContext(ctx, "DELETE", familyId, "", nil, task)
 	if err != nil {
 		return err
 	}
-	err = y.WaitBatchTask("DELETE", resp.TaskID, time.Second)
+	err = y.WaitBatchTaskContext(ctx, "DELETE", resp.TaskID, time.Second)
 	if err != nil {
 		return err
 	}
 	// 清除回收站
-	resp, err = y.CreateBatchTask("CLEAR_RECYCLE", familyId, "", nil, task)
+	resp, err = y.CreateBatchTaskContext(ctx, "CLEAR_RECYCLE", familyId, "", nil, task)
 	if err != nil {
 		return err
 	}
-	err = y.WaitBatchTask("CLEAR_RECYCLE", resp.TaskID, time.Second)
+	err = y.WaitBatchTaskContext(ctx, "CLEAR_RECYCLE", resp.TaskID, time.Second)
 	if err != nil {
 		return err
 	}
@@ -1501,8 +1493,13 @@ func (y *Cloud189PC) Delete(ctx context.Context, familyId string, srcObj model.O
 }
 
 func (y *Cloud189PC) CreateBatchTask(aType string, familyID string, targetFolderId string, other map[string]string, taskInfos ...BatchTaskInfo) (*CreateBatchTaskResp, error) {
+	return y.CreateBatchTaskContext(context.Background(), aType, familyID, targetFolderId, other, taskInfos...)
+}
+
+func (y *Cloud189PC) CreateBatchTaskContext(ctx context.Context, aType string, familyID string, targetFolderId string, other map[string]string, taskInfos ...BatchTaskInfo) (*CreateBatchTaskResp, error) {
 	var resp CreateBatchTaskResp
 	_, err := y.post(API_URL+"/batch/createBatchTask.action", func(req *resty.Request) {
+		req.SetContext(ctx)
 		req.SetFormData(map[string]string{
 			"type":      aType,
 			"taskInfos": MustString(utils.Json.MarshalToString(taskInfos)),
@@ -1523,8 +1520,13 @@ func (y *Cloud189PC) CreateBatchTask(aType string, familyID string, targetFolder
 
 // 检测任务状态
 func (y *Cloud189PC) CheckBatchTask(aType string, taskID string) (*BatchTaskStateResp, error) {
+	return y.CheckBatchTaskContext(context.Background(), aType, taskID)
+}
+
+func (y *Cloud189PC) CheckBatchTaskContext(ctx context.Context, aType string, taskID string) (*BatchTaskStateResp, error) {
 	var resp BatchTaskStateResp
 	_, err := y.post(API_URL+"/batch/checkBatchTask.action", func(req *resty.Request) {
+		req.SetContext(ctx)
 		req.SetFormData(map[string]string{
 			"type":   aType,
 			"taskId": taskID,
@@ -1553,7 +1555,12 @@ func (y *Cloud189PC) GetConflictTaskInfo(aType string, taskID string) (*BatchTas
 
 // 处理冲突
 func (y *Cloud189PC) ManageBatchTask(aType string, taskID string, targetFolderId string, taskInfos ...BatchTaskInfo) error {
+	return y.ManageBatchTaskContext(context.Background(), aType, taskID, targetFolderId, taskInfos...)
+}
+
+func (y *Cloud189PC) ManageBatchTaskContext(ctx context.Context, aType string, taskID string, targetFolderId string, taskInfos ...BatchTaskInfo) error {
 	_, err := y.post(API_URL+"/batch/manageBatchTask.action", func(req *resty.Request) {
+		req.SetContext(ctx)
 		req.SetFormData(map[string]string{
 			"targetFolderId": targetFolderId,
 			"type":           aType,
@@ -1566,20 +1573,60 @@ func (y *Cloud189PC) ManageBatchTask(aType string, taskID string, targetFolderId
 
 var ErrIsConflict = errors.New("there is a conflict with the target object")
 
+// DefaultBatchTaskTimeout bounds how long a batch task wait can block.
+const DefaultBatchTaskTimeout = 5 * time.Minute
+
 // 等待任务完成
 func (y *Cloud189PC) WaitBatchTask(aType string, taskID string, t time.Duration) error {
+	return y.WaitBatchTaskContext(context.Background(), aType, taskID, t)
+}
+
+func (y *Cloud189PC) WaitBatchTaskContext(ctx context.Context, aType string, taskID string, t time.Duration) error {
+	return waitBatchTaskWithContext(ctx, aType, taskID, t, DefaultBatchTaskTimeout,
+		func(ctx context.Context) (*BatchTaskStateResp, error) {
+			return y.CheckBatchTaskContext(ctx, aType, taskID)
+		}, nil)
+}
+
+func waitBatchTaskWithContext(ctx context.Context, aType string, taskID string, interval time.Duration, timeout time.Duration,
+	check func(context.Context) (*BatchTaskStateResp, error), onConflict func(context.Context) error) error {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	if interval <= 0 {
+		interval = time.Second
+	}
 	for {
-		state, err := y.CheckBatchTask(aType, taskID)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		state, err := check(ctx)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return err
 		}
 		switch state.TaskStatus {
 		case 2:
-			return ErrIsConflict
+			if onConflict == nil {
+				return ErrIsConflict
+			}
+			if err := onConflict(ctx); err != nil {
+				return err
+			}
 		case 4:
 			return nil
 		}
-		time.Sleep(t)
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 

@@ -251,7 +251,7 @@ func (y *Cloud189PC) Move(ctx context.Context, srcObj, dstDir model.Obj) (model.
 	isFamily := y.isFamily()
 	other := map[string]string{"targetFileName": dstDir.GetName()}
 
-	resp, err := y.CreateBatchTask("MOVE", IF(isFamily, y.FamilyID, ""), dstDir.GetID(), other, BatchTaskInfo{
+	resp, err := y.CreateBatchTaskContext(ctx, "MOVE", IF(isFamily, y.FamilyID, ""), dstDir.GetID(), other, BatchTaskInfo{
 		FileId:   srcObj.GetID(),
 		FileName: srcObj.GetName(),
 		IsFolder: BoolToNumber(srcObj.IsDir()),
@@ -259,7 +259,7 @@ func (y *Cloud189PC) Move(ctx context.Context, srcObj, dstDir model.Obj) (model.
 	if err != nil {
 		return nil, err
 	}
-	if err = y.WaitBatchTask("MOVE", resp.TaskID, time.Millisecond*400); err != nil {
+	if err = y.WaitBatchTaskContext(ctx, "MOVE", resp.TaskID, time.Millisecond*400); err != nil {
 		return nil, err
 	}
 
@@ -327,7 +327,7 @@ func (y *Cloud189PC) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
 	isFamily := y.isFamily()
 	other := map[string]string{"targetFileName": dstDir.GetName()}
 
-	resp, err := y.CreateBatchTask("COPY", IF(isFamily, y.FamilyID, ""), dstDir.GetID(), other, BatchTaskInfo{
+	resp, err := y.CreateBatchTaskContext(ctx, "COPY", IF(isFamily, y.FamilyID, ""), dstDir.GetID(), other, BatchTaskInfo{
 		FileId:   srcObj.GetID(),
 		FileName: srcObj.GetName(),
 		IsFolder: BoolToNumber(srcObj.IsDir()),
@@ -335,7 +335,7 @@ func (y *Cloud189PC) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
 	if err != nil {
 		return err
 	}
-	if err = y.WaitBatchTask("COPY", resp.TaskID, time.Second); err != nil {
+	if err = y.WaitBatchTaskContext(ctx, "COPY", resp.TaskID, time.Second); err != nil {
 		return err
 	}
 
@@ -354,7 +354,7 @@ func (y *Cloud189PC) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
 func (y *Cloud189PC) Remove(ctx context.Context, obj model.Obj) error {
 	isFamily := y.isFamily()
 
-	resp, err := y.CreateBatchTask("DELETE", IF(isFamily, y.FamilyID, ""), "", nil, BatchTaskInfo{
+	resp, err := y.CreateBatchTaskContext(ctx, "DELETE", IF(isFamily, y.FamilyID, ""), "", nil, BatchTaskInfo{
 		FileId:   obj.GetID(),
 		FileName: obj.GetName(),
 		IsFolder: BoolToNumber(obj.IsDir()),
@@ -363,7 +363,7 @@ func (y *Cloud189PC) Remove(ctx context.Context, obj model.Obj) error {
 		return err
 	}
 	// 批量任务数量限制，过快会导致无法删除
-	return y.WaitBatchTask("DELETE", resp.TaskID, time.Millisecond*200)
+	return y.WaitBatchTaskContext(ctx, "DELETE", resp.TaskID, time.Millisecond*200)
 }
 
 func (y *Cloud189PC) Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress) (newObj model.Obj, err error) {

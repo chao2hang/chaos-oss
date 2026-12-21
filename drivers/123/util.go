@@ -153,6 +153,10 @@ func GetApi(rawUrl string) string {
 //}
 
 func (d *Pan123) login() error {
+	return d.loginWithContext(context.Background())
+}
+
+func (d *Pan123) loginWithContext(ctx context.Context) error {
 	var body base.Json
 	if utils.IsEmailFormat(d.Username) {
 		body = base.Json{
@@ -168,6 +172,7 @@ func (d *Pan123) login() error {
 		}
 	}
 	res, err := base.RestyClient.R().
+		SetContext(ctx).
 		SetHeaders(map[string]string{
 			"origin":      "https://yun.123pan.com",
 			"referer":     "https://yun.123pan.com/",
@@ -203,9 +208,13 @@ func (d *Pan123) login() error {
 //}
 
 func (d *Pan123) Request(url string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
+	return d.RequestWithContext(context.Background(), url, method, callback, resp)
+}
+
+func (d *Pan123) RequestWithContext(ctx context.Context, url string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	isRetry := false
 do:
-	req := base.RestyClient.R()
+	req := base.RestyClient.R().SetContext(ctx)
 	req.SetHeaders(map[string]string{
 		"origin":        "https://yun.123pan.com",
 		"referer":       "https://yun.123pan.com/",
@@ -234,7 +243,7 @@ do:
 	code := utils.Json.Get(body, "code").ToInt()
 	if code != 0 {
 		if !isRetry && code == 401 {
-			err := d.login()
+			err := d.loginWithContext(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -248,7 +257,7 @@ do:
 
 func (d *Pan123) OfflineDownload(ctx context.Context, uri string, dstDir model.Obj) (int64, error) {
 	var resolveResp offlineResolveResp
-	_, err := d.Request(OfflineResolve, http.MethodPost, func(req *resty.Request) {
+	_, err := d.RequestWithContext(ctx, OfflineResolve, http.MethodPost, func(req *resty.Request) {
 		req.SetContext(ctx).SetBody(base.Json{
 			"urls": uri,
 		})
@@ -285,7 +294,7 @@ func (d *Pan123) OfflineDownload(ctx context.Context, uri string, dstDir model.O
 	}
 
 	var submitResp offlineSubmitResp
-	_, err = d.Request(OfflineSubmit, http.MethodPost, func(req *resty.Request) {
+	_, err = d.RequestWithContext(ctx, OfflineSubmit, http.MethodPost, func(req *resty.Request) {
 		req.SetContext(ctx).SetBody(base.Json{
 			"resource_list": []base.Json{
 				{
@@ -320,7 +329,7 @@ func (d *Pan123) GetOfflineTask(ctx context.Context, taskID int64) (*offlineTask
 	statusArr := []int{0, 1, 2, 3}
 	for {
 		var listResp offlineTaskListResp
-		_, err := d.Request(OfflineTaskList, http.MethodPost, func(req *resty.Request) {
+		_, err := d.RequestWithContext(ctx, OfflineTaskList, http.MethodPost, func(req *resty.Request) {
 			req.SetContext(ctx).SetBody(base.Json{
 				"current_page": page,
 				"page_size":    pageSize,
@@ -347,7 +356,7 @@ func (d *Pan123) DeleteOfflineTasks(ctx context.Context, taskIDs []int64) error 
 	if len(taskIDs) == 0 {
 		return nil
 	}
-	_, err := d.Request(OfflineTaskDelete, http.MethodPost, func(req *resty.Request) {
+	_, err := d.RequestWithContext(ctx, OfflineTaskDelete, http.MethodPost, func(req *resty.Request) {
 		req.SetContext(ctx).SetBody(base.Json{
 			"task_ids": taskIDs,
 		})
@@ -380,7 +389,7 @@ func (d *Pan123) getFiles(ctx context.Context, parentId string, name string) ([]
 			"operateType":          "4",
 			"inDirectSpace":        "false",
 		}
-		_res, err := d.Request(FileList, http.MethodGet, func(req *resty.Request) {
+		_res, err := d.RequestWithContext(ctx, FileList, http.MethodGet, func(req *resty.Request) {
 			req.SetQueryParams(query)
 		}, &resp)
 		if err != nil {
@@ -402,7 +411,7 @@ func (d *Pan123) getFiles(ctx context.Context, parentId string, name string) ([]
 
 func (d *Pan123) getUserInfo(ctx context.Context) (*UserInfoResp, error) {
 	var resp UserInfoResp
-	_, err := d.Request(UserInfo, http.MethodGet, func(req *resty.Request) {
+	_, err := d.RequestWithContext(ctx, UserInfo, http.MethodGet, func(req *resty.Request) {
 		req.SetContext(ctx)
 	}, &resp)
 	if err != nil {
