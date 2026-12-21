@@ -22,6 +22,23 @@ import (
 
 var listG singleflight.Group[[]model.Obj]
 
+// doWithContext runs a singleflight call but lets each caller stop waiting
+// when its own context is canceled. The shared call may still finish in the
+// background for other waiters.
+func doWithContext[T any](ctx context.Context, g *singleflight.Group[T], key string, fn func() (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	ch := g.DoChan(key, fn)
+	select {
+	case res := <-ch:
+		return res.Val, res.Err
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+}
+
 // List files in storage, not contains virtual file
 func List(ctx context.Context, storage driver.Driver, path string, args model.ListArgs) ([]model.Obj, error) {
 	return list(ctx, storage, path, args, nil)
@@ -48,7 +65,7 @@ func list(ctx context.Context, storage driver.Driver, path string, args model.Li
 		}
 	}
 
-	objs, err, _ := listG.Do(key, func() ([]model.Obj, error) {
+	objs, err := doWithContext(ctx, &listG, key, func() ([]model.Obj, error) {
 		dir, err := GetUnwrap(ctx, storage, path)
 		if err != nil {
 			return nil, errors.WithMessage(err, "failed get dir")
@@ -270,7 +287,10 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 		return ol, nil
 	}
 	for {
-		ol, err, _ := linkG.Do(key+"/"+typeKey, fn)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		ol, err := doWithContext(ctx, &linkG, key+"/"+typeKey, fn)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -308,7 +328,7 @@ func MakeDir(ctx context.Context, storage driver.Driver, path string) error {
 	}
 	path = utils.FixAndCleanPath(path)
 	key := Key(storage, path)
-	_, err, _ := mkdirG.Do(key, func() (any, error) {
+	_, err := doWithContext(ctx, &mkdirG, key, func() (any, error) {
 		// check if dir exists
 		f, err := Get(ctx, storage, path)
 		if err == nil {
@@ -614,11 +634,22 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
+	// Propagate the request context to the upload stream so blocking
+	// CacheFullAndWriter/GetSectionReader calls can be cancelled.
+	if setter, ok := file.(interface{ SetCtx(context.Context) }); ok {
+		setter.SetCtx(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// UrlTree PUT
 	if storage.Config().OnlyIndices {
 		var link string
 		dstDirPath, link = urlTreeSplitLineFormPath(stdpath.Join(dstDirPath, file.GetName()))
 		file = &stream.FileStream{Obj: &model.Object{Name: link}, Closers: utils.Closers{file}}
+		if setter, ok := file.(interface{ SetCtx(context.Context) }); ok {
+			setter.SetCtx(ctx)
+		}
 	}
 	// if file exist and size = 0, delete it
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
@@ -662,7 +693,9 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	// 如果小于0，则通过缓存获取完整大小，可能发生于流式上传
 	if file.GetSize() < 0 {
 		log.Warnf("file size < 0, try to get full size from cache")
-		file.CacheFullAndWriter(nil, nil)
+		if _, err := file.CacheFullAndWriter(nil, nil); err != nil {
+			return errors.WithMessage(err, "failed to cache file")
+		}
 	}
 
 	var newObj model.Obj

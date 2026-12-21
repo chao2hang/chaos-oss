@@ -229,22 +229,44 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 	}
 	storage.Modified = time.Now()
 	storage.MountPath = utils.FixAndCleanPath(storage.MountPath)
+
+	var storageDriver driver.Driver
+	if !oldStorage.Disabled || !storage.Disabled {
+		storageDriver, err = GetStorageByMountPath(oldStorage.MountPath)
+		if err != nil {
+			return errors.WithMessage(err, "failed get storage driver")
+		}
+	}
+
+	if storage.Disabled {
+		if !oldStorage.Disabled {
+			if err := storageDriver.Drop(ctx); err != nil {
+				return errors.Wrapf(err, "failed drop storage")
+			}
+			storage.SetStatus(DISABLED)
+		}
+		err = db.UpdateStorage(&storage)
+		if err != nil {
+			return errors.WithMessage(err, "failed update storage in database")
+		}
+		if !oldStorage.Disabled {
+			storagesMap.Delete(oldStorage.MountPath)
+			Cache.DeleteDirectoryTree(storageDriver, "/")
+			Cache.InvalidateStorageDetails(storageDriver)
+			go callStorageHooks("del", storageDriver)
+		}
+		return nil
+	}
+
 	err = db.UpdateStorage(&storage)
 	if err != nil {
 		return errors.WithMessage(err, "failed update storage in database")
 	}
-	if storage.Disabled {
-		return nil
-	}
-	storageDriver, err := GetStorageByMountPath(oldStorage.MountPath)
 	if oldStorage.MountPath != storage.MountPath {
 		// mount path renamed, need to drop the storage
 		storagesMap.Delete(oldStorage.MountPath)
 		Cache.DeleteDirectoryTree(storageDriver, "/")
 		Cache.InvalidateStorageDetails(storageDriver)
-	}
-	if err != nil {
-		return errors.WithMessage(err, "failed get storage driver")
 	}
 	err = storageDriver.Drop(ctx)
 	if err != nil {
@@ -389,7 +411,12 @@ func getStorageVirtualFilesByPath(prefix string, rootCallback func(driver.Driver
 		prefix += "/"
 	}
 	set := make(map[string]int)
-	var wg sync.WaitGroup
+	type callbackCall struct {
+		idx    int
+		driver driver.Driver
+		obj    model.Obj
+	}
+	var calls []callbackCall
 	for _, v := range storages {
 		// Exclude prefix itself and non prefix
 		p, found := strings.CutPrefix(utils.GetActualMountPath(v.GetStorage().MountPath), prefix)
@@ -405,11 +432,7 @@ func getStorageVirtualFilesByPath(prefix string, rootCallback func(driver.Driver
 			if !found {
 				files[idx].(*model.Object).Mask = model.Locked | model.Virtual
 				if rootCallback != nil {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						files[idx] = rootCallback(v, files[idx])
-					}()
+					calls = append(calls, callbackCall{idx: idx, driver: v, obj: files[idx]})
 				}
 			}
 			continue
@@ -425,19 +448,27 @@ func getStorageVirtualFilesByPath(prefix string, rootCallback func(driver.Driver
 			obj.Mask = model.Locked | model.Virtual
 			files = append(files, obj)
 			if rootCallback != nil {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					files[idx] = rootCallback(v, files[idx])
-				}()
+				calls = append(calls, callbackCall{idx: idx, driver: v, obj: obj})
 			}
 		} else {
 			obj.Mask = model.ReadOnly | model.Virtual
 			files = append(files, obj)
 		}
 	}
-	if rootCallback != nil {
+	if rootCallback != nil && len(calls) > 0 {
+		results := make([]model.Obj, len(calls))
+		var wg sync.WaitGroup
+		wg.Add(len(calls))
+		for i := range calls {
+			go func(i int) {
+				defer wg.Done()
+				results[i] = rootCallback(calls[i].driver, calls[i].obj)
+			}(i)
+		}
 		wg.Wait()
+		for i := range calls {
+			files[calls[i].idx] = results[i]
+		}
 	}
 	return files
 }
