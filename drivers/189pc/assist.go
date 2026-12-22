@@ -169,14 +169,12 @@ func (y *Cloud189PC) loginByPasswordAssist() (err error) {
 	if tokenInfo.ResCode != 0 {
 		return fmt.Errorf("%s", tokenInfo.ResMessage)
 	}
-	y.Addition.AccessToken = tokenInfo.AccessToken
-	y.Addition.RefreshToken = tokenInfo.RefreshToken
-	y.tokenInfo = &tokenInfo
+	y.installTokenInfo(&tokenInfo)
 	return nil
 }
 
 func buildAssistantResult(y *Cloud189PC) *AssistantResult {
-	t := y.tokenInfo
+	t := y.getTokenInfo()
 	if t == nil {
 		return nil
 	}

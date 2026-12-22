@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -27,6 +28,9 @@ type Cloud189PC struct {
 	loginParam  *LoginParam
 	qrcodeParam *QRLoginParam
 
+	tokenMu   sync.RWMutex
+	tokenGen  uint64
+	refreshMu sync.Mutex
 	tokenInfo *AppSessionResp
 
 	uploadThread int
@@ -88,12 +92,12 @@ func (y *Cloud189PC) Init(ctx context.Context) (err error) {
 
 		// 先尝试用Token刷新，之后尝试登陆
 		if y.Addition.AccessToken != "" {
-			y.tokenInfo = &AppSessionResp{AccessToken: y.Addition.AccessToken, RefreshToken: y.Addition.RefreshToken}
+			y.installTokenInfo(&AppSessionResp{AccessToken: y.Addition.AccessToken, RefreshToken: y.Addition.RefreshToken})
 			if err = y.refreshSession(); err != nil {
 				return err
 			}
 		} else if y.Addition.RefreshToken != "" {
-			y.tokenInfo = &AppSessionResp{RefreshToken: y.Addition.RefreshToken}
+			y.installTokenInfo(&AppSessionResp{RefreshToken: y.Addition.RefreshToken})
 			if err = y.refreshToken(); err != nil {
 				return err
 			}

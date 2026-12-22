@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -100,6 +101,9 @@ func (d *Pan123) newUpload(ctx context.Context, upReq *UploadResp, file model.Fi
 	}
 
 	thread := min(int(chunkCount), d.UploadThread)
+	if thread < 1 {
+		thread = 1
+	}
 	threadG, uploadCtx := errgroup.NewOrderedGroupWithContext(ctx, thread,
 		retry.Attempts(3),
 		retry.Delay(time.Second),
@@ -113,6 +117,17 @@ func (d *Pan123) newUpload(ctx context.Context, upReq *UploadResp, file model.Fi
 		s3PreSignedUrls, err := getS3UploadUrl(uploadCtx, upReq, start, end)
 		if err != nil {
 			return err
+		}
+		var s3UrlsMu sync.RWMutex
+		getSignedURL := func(part string) string {
+			s3UrlsMu.RLock()
+			defer s3UrlsMu.RUnlock()
+			return s3PreSignedUrls.Data.PreSignedUrls[part]
+		}
+		updateSignedURLs := func(urls map[string]string) {
+			s3UrlsMu.Lock()
+			s3PreSignedUrls.Data.PreSignedUrls = urls
+			s3UrlsMu.Unlock()
 		}
 		// upload each chunk
 		for cur := start; cur < end; cur++ {
@@ -132,9 +147,9 @@ func (d *Pan123) newUpload(ctx context.Context, upReq *UploadResp, file model.Fi
 				},
 				Do: func(ctx context.Context) (err error) {
 					reader.Seek(0, io.SeekStart)
-					uploadUrl := s3PreSignedUrls.Data.PreSignedUrls[strconv.Itoa(cur)]
+					uploadUrl := getSignedURL(strconv.Itoa(cur))
 					if uploadUrl == "" {
-						return fmt.Errorf("upload url is empty, s3PreSignedUrls: %+v", s3PreSignedUrls)
+						return fmt.Errorf("upload url is empty for chunk %d", cur)
 					}
 					req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadUrl, driver.NewLimitedUploadStream(ctx, reader))
 					if err != nil {
@@ -149,11 +164,11 @@ func (d *Pan123) newUpload(ctx context.Context, upReq *UploadResp, file model.Fi
 					defer res.Body.Close()
 					if res.StatusCode == http.StatusForbidden {
 						_, err, _ = singleflight.AnyGroup.Do(fmt.Sprintf("Pan123.newUpload_%p", threadG), func() (any, error) {
-							newS3PreSignedUrls, err := getS3UploadUrl(ctx, upReq, cur, end)
+							newS3PreSignedUrls, err := getS3UploadUrl(ctx, upReq, start, end)
 							if err != nil {
 								return nil, err
 							}
-							s3PreSignedUrls.Data.PreSignedUrls = newS3PreSignedUrls.Data.PreSignedUrls
+							updateSignedURLs(newS3PreSignedUrls.Data.PreSignedUrls)
 							return nil, nil
 						})
 						if err != nil {

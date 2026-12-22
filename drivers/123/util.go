@@ -156,7 +156,38 @@ func (d *Pan123) login() error {
 	return d.loginWithContext(context.Background())
 }
 
+func (d *Pan123) getAccessToken() (string, uint64) {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.AccessToken, d.tokenGen
+}
+
+func (d *Pan123) setAccessToken(token string) {
+	d.tokenMu.Lock()
+	d.AccessToken = token
+	d.tokenGen++
+	d.tokenMu.Unlock()
+}
+
 func (d *Pan123) loginWithContext(ctx context.Context) error {
+	d.loginMu.Lock()
+	defer d.loginMu.Unlock()
+	return d.loginWithContextLocked(ctx)
+}
+
+func (d *Pan123) reloginIfTokenChanged(ctx context.Context, seenGen uint64) error {
+	d.loginMu.Lock()
+	defer d.loginMu.Unlock()
+	d.tokenMu.RLock()
+	unchanged := d.tokenGen == seenGen
+	d.tokenMu.RUnlock()
+	if !unchanged {
+		return nil
+	}
+	return d.loginWithContextLocked(ctx)
+}
+
+func (d *Pan123) loginWithContextLocked(ctx context.Context) error {
 	var body base.Json
 	if utils.IsEmailFormat(d.Username) {
 		body = base.Json{
@@ -188,7 +219,7 @@ func (d *Pan123) loginWithContext(ctx context.Context) error {
 	if utils.Json.Get(res.Body(), "code").ToInt() != 200 {
 		err = errors.New(utils.Json.Get(res.Body(), "message").ToString())
 	} else {
-		d.AccessToken = utils.Json.Get(res.Body(), "data", "token").ToString()
+		d.setAccessToken(utils.Json.Get(res.Body(), "data", "token").ToString())
 	}
 	return err
 }
@@ -213,12 +244,13 @@ func (d *Pan123) Request(url string, method string, callback base.ReqCallback, r
 
 func (d *Pan123) RequestWithContext(ctx context.Context, url string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	isRetry := false
+	accessToken, tokenGen := d.getAccessToken()
 do:
 	req := base.RestyClient.R().SetContext(ctx)
 	req.SetHeaders(map[string]string{
 		"origin":        "https://yun.123pan.com",
 		"referer":       "https://yun.123pan.com/",
-		"authorization": "Bearer " + d.AccessToken,
+		"authorization": "Bearer " + accessToken,
 		"user-agent":    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) openlist-client",
 		"platform":      d.Platform,
 		"app-version":   "3",
@@ -243,10 +275,11 @@ do:
 	code := utils.Json.Get(body, "code").ToInt()
 	if code != 0 {
 		if !isRetry && code == 401 {
-			err := d.loginWithContext(ctx)
+			err := d.reloginIfTokenChanged(ctx, tokenGen)
 			if err != nil {
 				return nil, err
 			}
+			accessToken, tokenGen = d.getAccessToken()
 			isRetry = true
 			goto do
 		}

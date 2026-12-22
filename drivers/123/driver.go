@@ -30,6 +30,10 @@ type Pan123 struct {
 	model.Storage
 	Addition
 	apiRateLimit sync.Map
+
+	loginMu  sync.Mutex
+	tokenMu  sync.RWMutex
+	tokenGen uint64
 }
 
 func (d *Pan123) Config() driver.Config {

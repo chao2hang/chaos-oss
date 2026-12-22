@@ -63,11 +63,15 @@ const (
 
 func (y *Cloud189PC) SignatureHeader(url, method, params string, isFamily bool) map[string]string {
 	dateOfGmt := getHttpDateStr()
-	sessionKey := y.getTokenInfo().SessionKey
-	sessionSecret := y.getTokenInfo().SessionSecret
+	ti := y.getTokenInfo()
+	if ti == nil {
+		return map[string]string{"Date": dateOfGmt, "X-Request-ID": uuid.NewString()}
+	}
+	sessionKey := ti.SessionKey
+	sessionSecret := ti.SessionSecret
 	if isFamily {
-		sessionKey = y.getTokenInfo().FamilySessionKey
-		sessionSecret = y.getTokenInfo().FamilySessionSecret
+		sessionKey = ti.FamilySessionKey
+		sessionSecret = ti.FamilySessionSecret
 	}
 
 	header := map[string]string{
@@ -80,11 +84,15 @@ func (y *Cloud189PC) SignatureHeader(url, method, params string, isFamily bool) 
 }
 
 func (y *Cloud189PC) EncryptParams(params Params, isFamily bool) string {
-	sessionSecret := y.getTokenInfo().SessionSecret
-	if isFamily {
-		sessionSecret = y.getTokenInfo().FamilySessionSecret
+	ti := y.getTokenInfo()
+	if ti == nil {
+		return ""
 	}
-	if params != nil {
+	sessionSecret := ti.SessionSecret
+	if isFamily {
+		sessionSecret = ti.FamilySessionSecret
+	}
+	if params != nil && len(sessionSecret) >= 16 {
 		return AesECBEncrypt(params.Encode(), sessionSecret[:16])
 	}
 	return ""
@@ -94,51 +102,50 @@ func (y *Cloud189PC) request(url, method string, callback base.ReqCallback, para
 	if y.getTokenInfo() == nil {
 		return nil, fmt.Errorf("login failed")
 	}
-	req := y.getClient().R().SetQueryParams(clientSuffix())
+	for attempt := 0; ; attempt++ {
+		version := y.tokenVersion()
+		req := y.getClient().R().SetQueryParams(clientSuffix())
 
-	// 设置params
-	paramsData := y.EncryptParams(params, isBool(isFamily...))
-	if paramsData != "" {
-		req.SetQueryParam("params", paramsData)
-	}
+		// 设置params
+		paramsData := y.EncryptParams(params, isBool(isFamily...))
+		if paramsData != "" {
+			req.SetQueryParam("params", paramsData)
+		}
 
-	// Signature
-	req.SetHeaders(y.SignatureHeader(url, method, paramsData, isBool(isFamily...)))
+		// Signature
+		req.SetHeaders(y.SignatureHeader(url, method, paramsData, isBool(isFamily...)))
 
-	var erron RespErr
-	req.SetError(&erron)
+		var erron RespErr
+		req.SetError(&erron)
 
-	if callback != nil {
-		callback(req)
-	}
-	if resp != nil {
-		req.SetResult(resp)
-	}
-	res, err := req.Execute(method, url)
-	if err != nil {
-		return nil, err
-	}
-
-	if strings.Contains(res.String(), "userSessionBO is null") {
-		if err = y.refreshSession(); err != nil {
+		if callback != nil {
+			callback(req)
+		}
+		if resp != nil {
+			req.SetResult(resp)
+		}
+		res, err := req.Execute(method, url)
+		if err != nil {
 			return nil, err
 		}
-		return y.request(url, method, callback, params, resp, isFamily...)
-	}
 
-	// if erron.ErrorCode == "InvalidSessionKey" || erron.Code == "InvalidSessionKey" {
-	if strings.Contains(res.String(), "InvalidSessionKey") {
-		if err = y.refreshSession(); err != nil {
-			return nil, err
+		body := res.String()
+		if strings.Contains(body, "userSessionBO is null") || strings.Contains(body, "InvalidSessionKey") {
+			if attempt >= 1 {
+				return nil, errors.New("session invalid after refresh")
+			}
+			if err = y.refreshSessionIfVersion(version); err != nil {
+				return nil, err
+			}
+			continue
 		}
-		return y.request(url, method, callback, params, resp, isFamily...)
-	}
 
-	// 处理错误
-	if erron.HasError() {
-		return nil, &erron
+		// 处理错误
+		if erron.HasError() {
+			return nil, &erron
+		}
+		return res.Body(), nil
 	}
-	return res.Body(), nil
 }
 
 func (y *Cloud189PC) get(url string, callback base.ReqCallback, resp interface{}, isFamily ...bool) ([]byte, error) {
@@ -202,7 +209,7 @@ func (y *Cloud189PC) getFiles(ctx context.Context, fileId string, isFamily bool)
 			return nil, err
 		}
 		// 获取完毕跳出
-		if resp.FileListAO.Count == 0 {
+		if resp.FileListAO.Count == 0 || (len(resp.FileListAO.FolderList) == 0 && len(resp.FileListAO.FileList) == 0) {
 			break
 		}
 
@@ -262,7 +269,7 @@ func (y *Cloud189PC) findFileByName(ctx context.Context, searchName string, fold
 			return nil, err
 		}
 		// 获取完毕跳出
-		if resp.FileListAO.Count == 0 {
+		if resp.FileListAO.Count == 0 || (len(resp.FileListAO.FolderList) == 0 && len(resp.FileListAO.FileList) == 0) {
 			return nil, errs.ObjectNotFound
 		}
 		for i := 0; i < len(resp.FileListAO.FileList); i++ {
@@ -358,9 +365,7 @@ func (y *Cloud189PC) loginByPassword() (err error) {
 		err = fmt.Errorf("%s", tokenInfo.ResMessage)
 		return err
 	}
-	y.Addition.AccessToken = tokenInfo.AccessToken
-	y.Addition.RefreshToken = tokenInfo.RefreshToken
-	y.tokenInfo = &tokenInfo
+	y.installTokenInfo(&tokenInfo)
 	op.MustSaveDriverStorage(y)
 	return err
 }
@@ -417,9 +422,7 @@ func (y *Cloud189PC) loginByQRCode() error {
 		if tokenInfo.ResCode != 0 {
 			return fmt.Errorf("%s", tokenInfo.ResMessage)
 		}
-		y.Addition.AccessToken = tokenInfo.AccessToken
-		y.Addition.RefreshToken = tokenInfo.RefreshToken
-		y.tokenInfo = &tokenInfo
+		y.installTokenInfo(&tokenInfo)
 		op.MustSaveDriverStorage(y)
 		return nil
 	case -11001: // 二维码过期
@@ -581,12 +584,39 @@ func (y *Cloud189PC) initQRCodeParam() (err error) {
 
 // 刷新会话
 func (y *Cloud189PC) refreshSession() (err error) {
-	return y.refreshSessionWithRetry(0)
+	if y.ref != nil {
+		return y.ref.refreshSession()
+	}
+	y.refreshMu.Lock()
+	defer y.refreshMu.Unlock()
+	return y.refreshSessionLocked(0)
 }
 
 func (y *Cloud189PC) refreshSessionWithRetry(retryCount int) (err error) {
 	if y.ref != nil {
 		return y.ref.refreshSessionWithRetry(retryCount)
+	}
+	y.refreshMu.Lock()
+	defer y.refreshMu.Unlock()
+	return y.refreshSessionLocked(retryCount)
+}
+
+func (y *Cloud189PC) refreshSessionIfVersion(version uint64) (err error) {
+	if y.ref != nil {
+		return y.ref.refreshSessionIfVersion(version)
+	}
+	y.refreshMu.Lock()
+	defer y.refreshMu.Unlock()
+	if y.tokenVersion() != version {
+		return nil
+	}
+	return y.refreshSessionLocked(0)
+}
+
+func (y *Cloud189PC) refreshSessionLocked(retryCount int) (err error) {
+	ti := y.getTokenInfo()
+	if ti == nil {
+		return errors.New("login required")
 	}
 	var erron RespErr
 	var userSessionResp UserSessionResp
@@ -595,7 +625,7 @@ func (y *Cloud189PC) refreshSessionWithRetry(retryCount int) (err error) {
 		SetQueryParams(clientSuffix()).
 		SetQueryParams(map[string]string{
 			"appId":       APP_ID,
-			"accessToken": y.tokenInfo.AccessToken,
+			"accessToken": ti.AccessToken,
 		}).
 		SetHeader("X-Request-ID", uuid.NewString()).
 		Get(API_URL + "/getSessionForPC.action")
@@ -606,33 +636,52 @@ func (y *Cloud189PC) refreshSessionWithRetry(retryCount int) (err error) {
 	// token生效刷新token
 	if erron.HasError() {
 		if erron.ResCode == UserInvalidOpenTokenError {
-			return y.refreshTokenWithRetry(retryCount)
+			return y.refreshTokenLocked(retryCount)
 		}
 		return &erron
 	}
-	y.tokenInfo.UserSessionResp = userSessionResp
+	cur := y.getTokenInfo()
+	if cur == nil {
+		return errors.New("login required")
+	}
+	updated := *cur
+	updated.UserSessionResp = userSessionResp
+	y.installTokenInfo(&updated)
 	return nil
 }
 
 // refreshToken 刷新token，失败时返回错误，不再直接调用login
 func (y *Cloud189PC) refreshToken() (err error) {
-	return y.refreshTokenWithRetry(0)
+	if y.ref != nil {
+		return y.ref.refreshToken()
+	}
+	y.refreshMu.Lock()
+	defer y.refreshMu.Unlock()
+	return y.refreshTokenLocked(0)
 }
 
 func (y *Cloud189PC) refreshTokenWithRetry(retryCount int) (err error) {
 	if y.ref != nil {
 		return y.ref.refreshTokenWithRetry(retryCount)
 	}
+	y.refreshMu.Lock()
+	defer y.refreshMu.Unlock()
+	return y.refreshTokenLocked(retryCount)
+}
 
+func (y *Cloud189PC) refreshTokenLocked(retryCount int) (err error) {
 	// 限制重试次数，避免无限递归
 	if retryCount >= 3 {
-		if y.Addition.RefreshToken != "" {
-			y.Addition.RefreshToken = ""
+		if y.clearRefreshTokenIfSet() {
 			op.MustSaveDriverStorage(y)
 		}
 		return errors.New("refresh token failed after maximum retries")
 	}
 
+	ti := y.getTokenInfo()
+	if ti == nil {
+		return errors.New("login required")
+	}
 	var erron RespErr
 	var tokenInfo AppSessionResp
 	_, err = y.client.R().
@@ -641,7 +690,7 @@ func (y *Cloud189PC) refreshTokenWithRetry(retryCount int) (err error) {
 		SetError(&erron).
 		SetFormData(map[string]string{
 			"clientId":     APP_ID,
-			"refreshToken": y.tokenInfo.RefreshToken,
+			"refreshToken": ti.RefreshToken,
 			"grantType":    "refresh_token",
 			"format":       "json",
 		}).
@@ -652,8 +701,7 @@ func (y *Cloud189PC) refreshTokenWithRetry(retryCount int) (err error) {
 
 	// 如果刷新失败，返回错误给上层处理
 	if erron.HasError() {
-		if y.Addition.RefreshToken != "" {
-			y.Addition.RefreshToken = ""
+		if y.clearRefreshTokenIfSet() {
 			op.MustSaveDriverStorage(y)
 		}
 
@@ -665,11 +713,9 @@ func (y *Cloud189PC) refreshTokenWithRetry(retryCount int) (err error) {
 		return y.login()
 	}
 
-	y.Addition.AccessToken = tokenInfo.AccessToken
-	y.Addition.RefreshToken = tokenInfo.RefreshToken
-	y.tokenInfo = &tokenInfo
+	y.installTokenInfo(&tokenInfo)
 	op.MustSaveDriverStorage(y)
-	return y.refreshSessionWithRetry(retryCount + 1)
+	return y.refreshSessionLocked(retryCount + 1)
 }
 
 func (y *Cloud189PC) keepAlive() {
@@ -1225,8 +1271,11 @@ func (y *Cloud189PC) OldUpload(ctx context.Context, dstDir model.Obj, file model
 		}
 
 		_, err := y.put(ctx, status.FileUploadUrl, header, true, rateLimited, isFamily)
-		if err, ok := err.(*RespErr); ok && err.Code != "InputStreamReadError" {
-			return nil, err
+		if err != nil {
+			var respErr *RespErr
+			if !errors.As(err, &respErr) || respErr.Code != "InputStreamReadError" {
+				return nil, err
+			}
 		}
 
 		// 获取断点状态
@@ -1324,7 +1373,7 @@ func (y *Cloud189PC) isFamily() bool {
 }
 
 func (y *Cloud189PC) isLogin() bool {
-	if y.tokenInfo == nil {
+	if y.getTokenInfo() == nil {
 		return false
 	}
 	_, err := y.get(API_URL+"/getUserInfo.action", nil, nil)
@@ -1356,7 +1405,7 @@ func (y *Cloud189PC) cleanFamilyTransfer(ctx context.Context) error {
 			return err
 		}
 		// 获取完毕跳出
-		if resp.FileListAO.Count == 0 {
+		if resp.FileListAO.Count == 0 || (len(resp.FileListAO.FolderList) == 0 && len(resp.FileListAO.FileList) == 0) {
 			break
 		}
 
@@ -1634,7 +1683,60 @@ func (y *Cloud189PC) getTokenInfo() *AppSessionResp {
 	if y.ref != nil {
 		return y.ref.getTokenInfo()
 	}
-	return y.tokenInfo
+	y.tokenMu.RLock()
+	defer y.tokenMu.RUnlock()
+	if y.tokenInfo == nil {
+		return nil
+	}
+	cp := *y.tokenInfo
+	return &cp
+}
+
+func (y *Cloud189PC) tokenVersion() uint64 {
+	if y.ref != nil {
+		return y.ref.tokenVersion()
+	}
+	y.tokenMu.RLock()
+	defer y.tokenMu.RUnlock()
+	return y.tokenGen
+}
+
+func (y *Cloud189PC) installTokenInfo(ti *AppSessionResp) {
+	if y.ref != nil {
+		y.ref.installTokenInfo(ti)
+		return
+	}
+	y.tokenMu.Lock()
+	defer y.tokenMu.Unlock()
+	if ti == nil {
+		y.tokenInfo = nil
+	} else {
+		cp := *ti
+		y.tokenInfo = &cp
+		y.Addition.AccessToken = ti.AccessToken
+		y.Addition.RefreshToken = ti.RefreshToken
+	}
+	y.tokenGen++
+}
+
+func (y *Cloud189PC) clearRefreshTokenIfSet() bool {
+	if y.ref != nil {
+		return y.ref.clearRefreshTokenIfSet()
+	}
+	y.tokenMu.Lock()
+	defer y.tokenMu.Unlock()
+	changed := y.Addition.RefreshToken != "" || (y.tokenInfo != nil && y.tokenInfo.RefreshToken != "")
+	if !changed {
+		return false
+	}
+	y.Addition.RefreshToken = ""
+	if y.tokenInfo != nil {
+		cp := *y.tokenInfo
+		cp.RefreshToken = ""
+		y.tokenInfo = &cp
+	}
+	y.tokenGen++
+	return true
 }
 
 func (y *Cloud189PC) getClient() *resty.Client {
