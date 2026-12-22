@@ -70,10 +70,10 @@ func (b *s3Backend) ListBuckets(ctx context.Context) ([]gofakes3.BucketInfo, err
 	return response, nil
 }
 
-// ListBucket returns the contents of a bucket. The "lowest latency wins"
-// strategy races the listing against every configured path and merges
-// the results; entries that appear in more than one path are deduplicated
-// by name and the first path's metadata wins.
+// ListBucket returns the contents of a bucket. Listings for the configured
+// paths are raced and the first successful result wins, so a slow or broken
+// replica cannot delay list requests (or make missing prefixes wait for a
+// path-resolution timeout).
 func (b *s3Backend) ListBucket(ctx context.Context, bucketName string, prefix *gofakes3.Prefix, page gofakes3.ListBucketPage) (*gofakes3.ObjectList, error) {
 	bucket, err := getBucketByName(bucketName)
 	if err != nil {
@@ -91,56 +91,125 @@ func (b *s3Backend) ListBucket(ctx context.Context, bucketName string, prefix *g
 		prefix.HasDelimiter = false
 	}
 
-	response := gofakes3.NewObjectList()
 	dirPath, _ := prefixParser(prefix)
+	entries := listBucketEntries(ctx, bucketName, rankedPaths(bucket), dirPath)
+	response := buildBucketObjectList(prefix, dirPath, entries)
+	return b.pager(response, page)
+}
 
-	type result struct {
-		entries []model.Obj
-		err     error
-	}
-	paths := bucket.effectivePaths()
-	results := make([]result, len(paths))
-	var wg sync.WaitGroup
-	for i, p := range paths {
-		wg.Add(1)
-		go func(i int, p string) {
-			defer wg.Done()
-			entries, err := listPath(ctx, path.Join(p, dirPath))
-			results[i] = result{entries: entries, err: err}
-		}(i, p)
-	}
-	wg.Wait()
+const listPathTimeout = 5 * time.Second
 
-	seen := make(map[string]struct{}, 32)
-	mergeBucket := func(entries []model.Obj) {
-		for _, e := range entries {
-			name := e.GetName()
-			if _, ok := seen[name]; ok {
+// listPathFn is indirected so tests can simulate slow or failing paths
+// without configuring real storage mounts.
+var listPathFn = listPath
+
+type bucketListResult struct {
+	path    string
+	entries []model.Obj
+	err     error
+	elapsed time.Duration
+}
+
+func listBucketEntries(ctx context.Context, bucketName string, paths []string, dirPath string) []model.Obj {
+	if len(paths) == 0 {
+		return nil
+	}
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	results := make(chan bucketListResult, len(paths))
+	for _, p := range paths {
+		go func(p string) {
+			start := time.Now()
+			pctx := raceCtx
+			if listPathTimeout > 0 {
+				var pcancel context.CancelFunc
+				pctx, pcancel = context.WithTimeout(raceCtx, listPathTimeout)
+				defer pcancel()
+			}
+			entries, err := listPathFn(pctx, path.Join(p, dirPath))
+			results <- bucketListResult{
+				path:    p,
+				entries: entries,
+				err:     err,
+				elapsed: time.Since(start),
+			}
+		}(p)
+	}
+
+	remaining := len(paths)
+	for remaining > 0 {
+		select {
+		case <-ctx.Done():
+			return nil
+		case res := <-results:
+			remaining--
+			probe := probesFor(bucketName).get(res.path)
+			if res.err != nil {
+				probe.recordFailure()
 				continue
 			}
-			seen[name] = struct{}{}
-			if e.IsDir() {
-				response.AddPrefix(path.Join(dirPath, name) + "/")
-			} else {
-				response.Add(&gofakes3.Content{
-					Key:          path.Join(dirPath, name),
-					LastModified: gofakes3.NewContentTime(e.ModTime()),
-					Size:         e.GetSize(),
-				})
-			}
+			probe.recordSuccess(res.elapsed)
+			return res.entries
 		}
 	}
+	return nil
+}
 
-	for _, r := range results {
-		if r.err != nil {
-			// at least one path must be readable; if none are, the
-			// bucket is effectively empty (S3 returns [] not 404)
+// buildBucketObjectList applies S3 prefix/delimiter matching to a directory
+// listing. S3 prefixes are byte-wise starts-with filters: siblings that do not
+// match must never leak into Contents or CommonPrefixes.
+func buildBucketObjectList(prefix *gofakes3.Prefix, dirPath string, entries []model.Obj) *gofakes3.ObjectList {
+	response := gofakes3.NewObjectList()
+	seenContents := make(map[string]struct{}, len(entries))
+	seenPrefixes := make(map[string]struct{}, 8)
+
+	for _, e := range entries {
+		name := e.GetName()
+		if name == "" {
 			continue
 		}
-		mergeBucket(r.entries)
+		key := path.Join(dirPath, name)
+		isDir := e.IsDir()
+		if isDir {
+			key += "/"
+		}
+
+		var match gofakes3.PrefixMatch
+		if !prefix.Match(key, &match) {
+			continue
+		}
+		if isDir {
+			target := key
+			if match.CommonPrefix && match.MatchedPart != "" {
+				target = match.MatchedPart
+			}
+			if _, ok := seenPrefixes[target]; !ok {
+				seenPrefixes[target] = struct{}{}
+				response.AddPrefix(target)
+			}
+			continue
+		}
+		if match.CommonPrefix {
+			target := match.MatchedPart
+			if _, ok := seenPrefixes[target]; !ok {
+				seenPrefixes[target] = struct{}{}
+				response.AddPrefix(target)
+			}
+			continue
+		}
+		if _, ok := seenContents[key]; ok {
+			continue
+		}
+		seenContents[key] = struct{}{}
+		response.Add(&gofakes3.Content{
+			Key:          key,
+			LastModified: gofakes3.NewContentTime(e.ModTime()),
+			Size:         e.GetSize(),
+		})
 	}
 
-	return b.pager(response, page)
+	return response
 }
 
 func listPath(ctx context.Context, fullPath string) ([]model.Obj, error) {

@@ -68,6 +68,32 @@ func TestHasNonObjectQuery(t *testing.T) {
 	}
 }
 
+func TestIsPresignedRequest(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		auth string
+		want bool
+	}{
+		{name: "header only", raw: "/bucket/object", auth: "AWS4-HMAC-SHA256 Credential=ak/20261222/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=sig", want: false},
+		{name: "sigv4 presigned", raw: "/bucket/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc", want: true},
+		{name: "sigv2 presigned", raw: "/bucket/object?AWSAccessKeyId=ak&Signature=sig&Expires=1", want: true},
+		{name: "incomplete v2", raw: "/bucket/object?AWSAccessKeyId=ak", want: false},
+		{name: "empty signature", raw: "/bucket/object?X-Amz-Signature=", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", tt.raw, nil)
+			if tt.auth != "" {
+				req.Header.Set("Authorization", tt.auth)
+			}
+			if got := isPresignedRequest(req); got != tt.want {
+				t.Fatalf("isPresignedRequest(%q) = %v, want %v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAsHTTPDirectUploadInfo(t *testing.T) {
 	info := model.HttpDirectUploadInfo{UploadURL: "https://example.com/upload"}
 	got, ok := asHTTPDirectUploadInfo(info)

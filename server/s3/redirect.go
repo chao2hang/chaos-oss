@@ -45,7 +45,7 @@ func directObjectURL(r *http.Request) (string, bool) {
 	if r.Method != http.MethodGet {
 		return "", false
 	}
-	if hasNonObjectQuery(r) || !s3RequestAuthorized(r) {
+	if hasNonObjectQuery(r) || !isPresignedRequest(r) || !s3RequestAuthorized(r) {
 		return "", false
 	}
 	bucketName, objectName, ok := parseObjectPath(r.URL.Path)
@@ -171,6 +171,19 @@ func hasNonObjectQuery(r *http.Request) bool {
 		return true
 	}
 	return false
+}
+
+// isPresignedRequest reports whether the request carries signature
+// credentials in the query string (SigV4 or legacy SigV2). Only presigned
+// GETs may be redirected to the storage provider's direct link; clients
+// using an Authorization header (boto3, AWS CLI, ...) expect a 200 response
+// with the object body and do not follow 302 redirects.
+func isPresignedRequest(r *http.Request) bool {
+	query := r.URL.Query()
+	if query.Get("X-Amz-Signature") != "" {
+		return true
+	}
+	return query.Get("AWSAccessKeyId") != "" && query.Get("Signature") != ""
 }
 
 func s3RequestAuthorized(r *http.Request) bool {
