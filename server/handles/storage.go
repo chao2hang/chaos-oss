@@ -34,7 +34,15 @@ type detailWithIndex struct {
 func makeStorageResp(ctx *gin.Context, storages []model.Storage) []*StorageResp {
 	ret := make([]*StorageResp, len(storages))
 	detailsChan := make(chan detailWithIndex, len(storages))
+	baseCtx := context.Background()
+	if ctx != nil && ctx.Request != nil {
+		baseCtx = ctx.Request.Context()
+	}
+	detailsCtx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+	defer cancel()
+
 	workerCount := 0
+	sem := make(chan struct{}, 8)
 	for i, s := range storages {
 		ret[i] = &StorageResp{
 			Storage:      s,
@@ -53,7 +61,13 @@ func makeStorageResp(ctx *gin.Context, storages []model.Storage) []*StorageResp 
 		}
 		workerCount++
 		go func(dri driver.Driver, idx int) {
-			details, e := op.GetStorageDetails(ctx, dri)
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-detailsCtx.Done():
+				return
+			}
+			details, e := op.GetStorageDetails(detailsCtx, dri)
 			if e != nil {
 				if !errors.Is(e, errs.NotImplement) && !errors.Is(e, errs.StorageNotInit) {
 					log.Errorf("failed get %s details: %+v", dri.GetStorage().MountPath, e)
@@ -67,8 +81,8 @@ func makeStorageResp(ctx *gin.Context, storages []model.Storage) []*StorageResp 
 		case r := <-detailsChan:
 			ret[r.idx].MountDetails = r.val
 			workerCount--
-		case <-time.After(time.Second * 3):
-			workerCount = 0
+		case <-detailsCtx.Done():
+			return ret
 		}
 	}
 	return ret

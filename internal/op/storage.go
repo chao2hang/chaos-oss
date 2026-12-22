@@ -509,7 +509,7 @@ func GetStorageDetails(ctx context.Context, storage driver.Driver, refresh ...bo
 			return ret, nil
 		}
 	}
-	details, err, _ := detailsG.Do(storage.GetStorage().MountPath, func() (*model.StorageDetails, error) {
+	ch := detailsG.DoChan(storage.GetStorage().MountPath, func() (*model.StorageDetails, error) {
 		ret, err := wd.GetDetails(ctx)
 		if err != nil {
 			return nil, err
@@ -517,5 +517,10 @@ func GetStorageDetails(ctx context.Context, storage driver.Driver, refresh ...bo
 		Cache.SetStorageDetails(storage, ret)
 		return ret, nil
 	})
-	return details, err
+	select {
+	case res := <-ch:
+		return res.Val, res.Err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
